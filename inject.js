@@ -18,6 +18,7 @@
   const loadedModels = [];
   const modelCache = new Map(); // Prevent duplicate captures by URL
   let captureSeq = 0;
+  let corsBlockedCount = 0; // Model responses that could not be read (CORS/opaque)
 
   function buildFilename(url, source) {
     if (url) {
@@ -307,6 +308,18 @@
       detail: { requestId, action, ...data }
     }));
   }
+
+  // Human-readable warnings describing why extraction may be limited.
+  function buildScanWarnings(hasSceneGraph) {
+    const warnings = [];
+    if (!hasSceneGraph && detectedData.canvases.length > 0) {
+      warnings.push('Canvas found but no accessible Three.js scene graph. The page may use raw WebGL or a wrapper that does not expose Three.js.');
+    }
+    if (corsBlockedCount > 0) {
+      warnings.push(`${corsBlockedCount} model response(s) could not be read because of CORS/opaque responses.`);
+    }
+    return warnings;
+  }
   
   // Scan page for Three.js content - ENHANCED VERSION
   async function scanPage() {
@@ -344,7 +357,9 @@
         scenes: [],
         models: loadedModels.map(metaOf),
         totalMeshes: 0,
-        networkModels: loadedModels.length
+        networkModels: loadedModels.length,
+        sceneGraphAvailable: false,
+        warnings: buildScanWarnings(false)
       };
     }
     
@@ -372,12 +387,15 @@
     console.log(`[3D Model Exporter] Ã”Â£Ã´ Found ${detectedData.scenes.length} scenes with ${totalMeshes} total meshes`);
     console.log(`[3D Model Exporter] Ã”Â£Ã´ Captured ${loadedModels.length} models from network`);
     
+    const hasSceneGraph = detectedData.scenes.length > 0;
     return {
       canvasCount: canvases.length,
       scenes: sceneData,
       models: loadedModels.map(metaOf),
       totalMeshes,
-      networkModels: loadedModels.length
+      networkModels: loadedModels.length,
+      sceneGraphAvailable: hasSceneGraph,
+      warnings: buildScanWarnings(hasSceneGraph)
     };
   }
   
@@ -1513,19 +1531,23 @@
       
       const response = await originalFetch.apply(this, args);
       
-      // Clone response to allow reading
-      const clonedResponse = response.clone();
-      
       // Check if this is a 3D model file
       if (isModelFile(url)) {
         console.log('[3D Model Exporter] MODEL FILE DETECTED:', url);
-        try {
-          const buffer = await clonedResponse.arrayBuffer();
-          if (isGLBBuffer(buffer) || getModelType(url) === 'gltf') {
-            storeCapturedModel({ buffer, source: 'fetch', url, type: getModelType(url) });
+        if (response.type === 'opaque') {
+          // Cross-origin response without CORS headers - the body cannot be read.
+          corsBlockedCount++;
+          console.warn('[3D Model Exporter] Opaque (CORS-restricted) model response, cannot read body:', url);
+        } else {
+          try {
+            const buffer = await response.clone().arrayBuffer();
+            if (isGLBBuffer(buffer) || getModelType(url) === 'gltf') {
+              storeCapturedModel({ buffer, source: 'fetch', url, type: getModelType(url) });
+            }
+          } catch (e) {
+            corsBlockedCount++;
+            console.error('[3D Model Exporter] Failed to read model response (possibly CORS):', url, e);
           }
-        } catch (e) {
-          console.error('[3D Model Exporter] Failed to capture model:', e);
         }
       }
       
@@ -1561,9 +1583,14 @@
                 if (isGLBBuffer(this.response) || type === 'gltf') {
                   storeCapturedModel({ buffer: this.response, source: 'xhr', url, type });
                 }
+              } else if (this.response == null) {
+                // Body is not accessible (CORS-restricted response).
+                corsBlockedCount++;
+                console.warn('[3D Model Exporter] XHR model response unreadable (possibly CORS):', url);
               }
             } catch (e) {
-              console.error('[3D Model Exporter] Failed to capture XHR model:', e);
+              corsBlockedCount++;
+              console.error('[3D Model Exporter] Failed to read XHR model response:', e);
             }
           }
         });

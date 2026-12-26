@@ -13,6 +13,19 @@ const formatSelect = document.getElementById('format-select');
 const targetSelect = document.getElementById('target-select');
 const messageEl = document.getElementById('message');
 
+// Map a capture source to a friendly strategy label.
+const SOURCE_LABELS = {
+  'fetch': 'Direct URL',
+  'xhr': 'Direct URL',
+  'worker-decrypt': 'Worker',
+  'worker-nested': 'Worker',
+  'createObjectURL': 'Blob'
+};
+
+function sourceLabel(source) {
+  return SOURCE_LABELS[source] || source || 'Unknown';
+}
+
 // Initialize popup
 document.addEventListener('DOMContentLoaded', () => {
   scanBtn.addEventListener('click', scanPage);
@@ -57,10 +70,15 @@ async function scanPage() {
     updateUI(sceneData);
     
     if (sceneData.scenes.length > 0 || sceneData.models.length > 0) {
-      showMessage('✅ 3D content detected!', 'success');
+      const parts = [];
+      if (sceneData.models.length > 0) parts.push(`${sceneData.models.length} model`);
+      if (sceneData.scenes.length > 0) parts.push(`${sceneData.scenes.length} scene`);
+      showMessage(`✅ 3D content detected (${parts.join(', ')})`, 'success');
       exportBtn.disabled = false;
       targetSelect.disabled = false;
       populateTargetSelect();
+    } else if (sceneData.warnings && sceneData.warnings.length > 0) {
+      showMessage(sceneData.warnings[0], 'error');
     } else {
       showMessage('No Three.js scenes or models detected on this page', 'info');
     }
@@ -108,7 +126,7 @@ function populateTargetSelect() {
         || (model.url ? model.url.split('/').pop().split('?')[0] : '')
         || `model-${index + 1}.${model.type || 'glb'}`;
       const sizeKB = model.size ? ` (${(model.size / 1024).toFixed(2)} KB)` : '';
-      option.textContent = `${filename}${sizeKB}`;
+      option.textContent = `${filename}${sizeKB} · ${sourceLabel(model.source)}`;
       option.title = model.url || filename;
       networkGroup.appendChild(option);
     });

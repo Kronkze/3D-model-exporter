@@ -5,9 +5,8 @@
   "description": "Extract 3D models from Three.js and decrypt Meshy.ai files",
   "permissions": [
     "activeTab",
-    "downloads",
-    "storage",
-    "scripting"
+    "scripting",
+    "downloads"
   ],
   "host_permissions": [
     "<all_urls>"
