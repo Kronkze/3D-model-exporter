@@ -1,124 +1,106 @@
-// Content script - bridge between popup and page context (v0.2.0)
-// inject.js now auto-loads via manifest.json content_scripts with world: "MAIN"
+// Content script (ISOLATED world) - bridge between popup and page (MAIN world)
+//
+// inject.js runs in the MAIN world and streams MODEL_CAPTURED notifications via
+// window.postMessage. Popup requests (scan/export) are forwarded to the MAIN
+// world over the same postMessage channel, because window.postMessage is the
+// only channel that reliably crosses the ISOLATED <-> MAIN world boundary (a
+// CustomEvent's `detail` does not reach the other world).
 
-console.log('[3D Model Exporter] Content script (ISOLATED world) loaded');
+// Guard against double-injection (manifest content_script + scripting.executeScript).
+if (!window.__meshgrabContentInitialized) {
+  window.__meshgrabContentInitialized = true;
 
-// Load exporter library into page context
-function loadExporter(src) {
-  return new Promise((resolve, reject) => {
-    const script = document.createElement('script');
-    script.src = chrome.runtime.getURL(src);
-    script.onload = () => {
-      resolve();
-      script.remove();
-    };
-    script.onerror = () => {
-      reject(new Error(`Failed to load ${src}`));
-      script.remove();
-    };
-    (document.head || document.documentElement).appendChild(script);
+  console.log('[3D Model Exporter] Content script (ISOLATED world) loaded');
+
+  const pending = new Map(); // requestId -> sendResponse
+
+  // Load an exporter library into the page (MAIN world) context.
+  function loadExporter(src) {
+    return new Promise((resolve, reject) => {
+      const script = document.createElement('script');
+      script.src = chrome.runtime.getURL(src);
+      script.onload = () => {
+        resolve();
+        script.remove();
+      };
+      script.onerror = () => {
+        reject(new Error(`Failed to load ${src}`));
+        script.remove();
+      };
+      (document.head || document.documentElement).appendChild(script);
+    });
+  }
+
+  // Messages coming from the MAIN world (inject.js).
+  window.addEventListener('message', (event) => {
+    if (event.source !== window) return;
+    const data = event.data;
+    if (!data || typeof data !== 'object') return;
+
+    // A model was captured -> persist its metadata so the popup can list it.
+    if (data.type === 'MODEL_CAPTURED' && data.model) {
+      chrome.runtime.sendMessage({ type: 'SAVE_MODEL', model: data.model });
+      return;
+    }
+
+    // The MAIN world asks us to inject the exporter libraries into the page.
+    if (data.__meshgrab === 'req' && data.action === 'load-exporters') {
+      loadExportersForPage(data.requestId);
+      return;
+    }
+
+    // A response to a scan/export request we sent.
+    if (data.__meshgrab === 'res') {
+      const sendResponse = pending.get(data.requestId);
+      if (!sendResponse) return;
+      pending.delete(data.requestId);
+
+      if (data.error) {
+        sendResponse({ error: data.error });
+      } else if (typeof data.downloadUrl === 'string') {
+        sendResponse({ downloadUrl: data.downloadUrl });
+      } else {
+        sendResponse({ data: data.data });
+      }
+    }
   });
-}
 
-// Listen for exporter loading requests from inject.js
-window.addEventListener('meshgrab-load-exporters', async (event) => {
-  const { requestId } = event.detail;
-  
-  try {
-    // Load both exporters
-    await loadExporter('lib/GLTFExporter.js');
-    await loadExporter('lib/OBJExporter.js');
-    
-    // Notify inject.js that exporters are loaded
-    window.dispatchEvent(new CustomEvent('meshgrab-exporters', {
-      detail: { requestId, action: 'exportersLoaded' }
-    }));
-  } catch (error) {
-    console.error('[MeshGrab] Failed to load exporters:', error);
-    window.dispatchEvent(new CustomEvent('meshgrab-exporters', {
-      detail: { requestId, action: 'exportersLoaded', error: error.message }
-    }));
-  }
-});
-
-// Listen for messages from popup
-chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
-  if (request.action === 'scan') {
-    handleScan(sendResponse);
-    return true; // Keep channel open for async response
-  } else if (request.action === 'export') {
-    handleExport(request.format, request.target, sendResponse);
-    return true;
-  }
-});
-
-// Handle scan request
-function handleScan(sendResponse) {
-  // Send message to injected script via custom event
-  const requestId = generateRequestId();
-  
-  // Listen for response
-  const responseHandler = (event) => {
-    if (event.detail.requestId === requestId && event.detail.action === 'scanResponse') {
-      window.removeEventListener('meshgrab-response', responseHandler);
-      
-      if (event.detail.error) {
-        sendResponse({ error: event.detail.error });
-      } else {
-        sendResponse({ data: event.detail.data });
-      }
+  async function loadExportersForPage(requestId) {
+    try {
+      await loadExporter('lib/GLTFExporter.js');
+      await loadExporter('lib/OBJExporter.js');
+      window.postMessage({ __meshgrab: 'res', action: 'exportersLoaded', requestId }, '*');
+    } catch (error) {
+      console.error('[MeshGrab] Failed to load exporters:', error);
+      window.postMessage({ __meshgrab: 'res', action: 'exportersLoaded', requestId, error: error.message }, '*');
     }
-  };
-  
-  window.addEventListener('meshgrab-response', responseHandler);
-  
-  // Send scan request
-  window.dispatchEvent(new CustomEvent('meshgrab-request', {
-    detail: { action: 'scan', requestId }
-  }));
-  
-  // Timeout after 15 seconds (heavy React Three Fiber pages can take a while)
-  setTimeout(() => {
-    window.removeEventListener('meshgrab-response', responseHandler);
-    sendResponse({ error: 'Scan timeout - page may not be using Three.js' });
-  }, 15000);
-}
+  }
 
-// Handle export request
-function handleExport(format, target, sendResponse) {
-  const requestId = generateRequestId();
-  
-  // Listen for response
-  const responseHandler = (event) => {
-    if (event.detail.requestId === requestId && event.detail.action === 'exportResponse') {
-      window.removeEventListener('meshgrab-response', responseHandler);
-      
-      if (event.detail.error) {
-        sendResponse({ error: event.detail.error });
-      } else {
-        sendResponse({ downloadUrl: event.detail.downloadUrl });
-      }
+  // Messages from the popup.
+  chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
+    if (request.action === 'scan') {
+      requestPage('scan', {}, sendResponse);
+      return true; // Keep channel open for async response
     }
-  };
-  
-  window.addEventListener('meshgrab-response', responseHandler);
-  
-  // Send export request
-  window.dispatchEvent(new CustomEvent('meshgrab-request', {
-    detail: { action: 'export', format, target, requestId }
-  }));
-  
-  // Timeout after 30 seconds (large models take time to encode)
-  setTimeout(() => {
-    window.removeEventListener('meshgrab-response', responseHandler);
-    sendResponse({ error: 'Export timeout' });
-  }, 30000);
-}
+    if (request.action === 'export') {
+      requestPage('export', { format: request.format, target: request.target }, sendResponse);
+      return true;
+    }
+  });
 
-// Generate unique request ID
-function generateRequestId() {
-  return `req-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
-}
+  // Forward a request to the MAIN world and resolve when it answers.
+  function requestPage(action, extra, sendResponse) {
+    const requestId = `req-${Date.now()}-${Math.random().toString(36).slice(2, 11)}`;
+    pending.set(requestId, sendResponse);
 
-// Log initialization
-console.log('[3D Model Exporter] Content script loaded');
+    window.postMessage({ __meshgrab: 'req', action, requestId, ...extra }, '*');
+
+    const timeoutMs = action === 'export' ? 30000 : 15000;
+    setTimeout(() => {
+      if (pending.has(requestId)) {
+        pending.delete(requestId);
+        sendResponse({ error: action === 'export' ? 'Export timeout' : 'Scan timeout - page may not be using Three.js' });
+      }
+    }, timeoutMs);
+  }
+}

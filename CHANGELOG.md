@@ -2,6 +2,17 @@
 
 All notable changes to 3D Model Exporter will be documented in this file.
 
+## [1.1.0] - 2026-12-27
+
+### Page Stability Fix
+
+- **FIXED (critical)**: Removed `disableAntiDebugProtection()`, which ran at `document_start` in the page (MAIN) world and overrode globals (`window.Function`, `Object.freeze`, `Object.seal`, `Function.prototype.toString`, `console.clear`). These overrides broke host-page JS bundles (React/Webpack), so pages failed to boot and no Three.js/canvas/model could be detected.
+- **CHANGED**: Worker `onmessage` shim is no longer enumerable (avoids leaking an own property onto native `Worker` instances).
+- **CHANGED**: Three.js detection retries are now bounded (max 20) instead of an endless 500ms timer.
+- **NEW**: GLB capture now also recognises model bytes delivered as a typed-array view (`Uint8Array`/`DataView`), not only as an `ArrayBuffer`, so decrypted models returned from a Worker are detected reliably.
+- **FIXED (critical)**: Content <-> inject bridge moved from `CustomEvent` to `window.postMessage`. A `CustomEvent`'s `detail` does not cross the ISOLATED <-> MAIN world boundary, so scan/export always timed out ("Scan timeout" / "Export timeout"); `postMessage` does cross it, so captured models can now actually be downloaded.
+- **FIXED**: Content script no longer double-initialises when re-injected by the popup (guarded with a window flag).
+
 ## [1.0.9] - 2026-12-27
 
 ### Detection & Download Recovery
