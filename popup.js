@@ -1,4 +1,4 @@
-// Popup script for 3D Model Exporter extension v1.1.0
+// Popup script for 3D Model Exporter extension v1.1.1
 
 let sceneData = null;       // Result of the last live scan (may be null).
 let storedModels = [];      // Captured-model metadata persisted by the extension.
@@ -237,18 +237,13 @@ async function exportModel() {
       filename = `meshgrab-export-${Date.now()}.${format}`;
     }
 
-    // Route the download through the background service worker so it can build
-    // a Blob (extension origin) and show the "Save As" dialog. Sending the raw
-    // data: URL through runtime messaging keeps the bytes intact.
-    const dl = await chrome.runtime.sendMessage({
-      type: 'DOWNLOAD_MODEL',
-      dataUrl: response.downloadUrl,
-      filename: filename
+    // Download the blob: URL returned by the page. saveAs: true makes Chrome
+    // prompt for the save location.
+    await chrome.downloads.download({
+      url: response.downloadUrl,
+      filename: filename,
+      saveAs: true
     });
-
-    if (!dl || !dl.success) {
-      throw new Error((dl && dl.error) || 'Download failed');
-    }
 
     if (isModel) {
       showMessage(`✅ Downloaded ${filename} successfully!`, 'success');
