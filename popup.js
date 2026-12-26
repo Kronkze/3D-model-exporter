@@ -13,6 +13,19 @@ const formatSelect = document.getElementById('format-select');
 const targetSelect = document.getElementById('target-select');
 const messageEl = document.getElementById('message');
 
+// Map a capture source to a friendly strategy label.
+const SOURCE_LABELS = {
+  'fetch': 'Direct URL',
+  'xhr': 'Direct URL',
+  'worker-decrypt': 'Worker',
+  'worker-nested': 'Worker',
+  'createObjectURL': 'Blob'
+};
+
+function sourceLabel(source) {
+  return SOURCE_LABELS[source] || source || 'Unknown';
+}
+
 // Initialize popup
 document.addEventListener('DOMContentLoaded', () => {
   scanBtn.addEventListener('click', scanPage);
@@ -26,7 +39,7 @@ document.addEventListener('DOMContentLoaded', () => {
 async function scanPage() {
   showMessage('Scanning page...', 'info');
   scanBtn.disabled = true;
-  scanBtn.innerHTML = 'Â­ÅŸÃ¶Ä± Scanning<span class="loading"></span>';
+  scanBtn.innerHTML = '🔍 Scanning<span class="loading"></span>';
   
   try {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
@@ -57,10 +70,15 @@ async function scanPage() {
     updateUI(sceneData);
     
     if (sceneData.scenes.length > 0 || sceneData.models.length > 0) {
-      showMessage('Ã”Â£Ã´ 3D content detected!', 'success');
+      const parts = [];
+      if (sceneData.models.length > 0) parts.push(`${sceneData.models.length} model`);
+      if (sceneData.scenes.length > 0) parts.push(`${sceneData.scenes.length} scene`);
+      showMessage(`✅ 3D content detected (${parts.join(', ')})`, 'success');
       exportBtn.disabled = false;
       targetSelect.disabled = false;
       populateTargetSelect();
+    } else if (sceneData.warnings && sceneData.warnings.length > 0) {
+      showMessage(sceneData.warnings[0], 'error');
     } else {
       showMessage('No Three.js scenes or models detected on this page', 'info');
     }
@@ -70,7 +88,7 @@ async function scanPage() {
     showMessage(`Error: ${error.message}`, 'error');
   } finally {
     scanBtn.disabled = false;
-    scanBtn.innerHTML = 'Â­ÅŸÃ¶Ä± Scan Page';
+    scanBtn.innerHTML = '🔍 Scan Page';
   }
 }
 
@@ -79,7 +97,7 @@ function updateUI(data) {
   updateStatusValue(canvasCountEl, data.canvasCount);
   updateStatusValue(sceneCountEl, data.scenes.length);
   updateStatusValue(meshCountEl, data.totalMeshes);
-  updateStatusValue(modelCountEl, data.models.length + (data.networkModels || 0));
+  updateStatusValue(modelCountEl, data.models.length);
   
   // Show network models count if different
   if (data.networkModels && data.networkModels > 0) {
@@ -99,15 +117,17 @@ function populateTargetSelect() {
   // Add network-captured models FIRST (Tripo.ai style - direct download)
   if (sceneData.models && sceneData.models.length > 0) {
     const networkGroup = document.createElement('optgroup');
-    networkGroup.label = 'Â­ÅŸÃ´Ä Captured Models (Direct Download)';
+    networkGroup.label = '📥 Captured Models (Direct Download)';
     
     sceneData.models.forEach((model, index) => {
       const option = document.createElement('option');
       option.value = `model-${index}`;
-      const filename = model.url.split('/').pop().split('?')[0] || 'model';
+      const filename = model.filename
+        || (model.url ? model.url.split('/').pop().split('?')[0] : '')
+        || `model-${index + 1}.${model.type || 'glb'}`;
       const sizeKB = model.size ? ` (${(model.size / 1024).toFixed(2)} KB)` : '';
-      option.textContent = `${filename}${sizeKB}`;
-      option.title = model.url;
+      option.textContent = `${filename}${sizeKB} · ${sourceLabel(model.source)}`;
+      option.title = model.url || filename;
       networkGroup.appendChild(option);
     });
     
@@ -117,7 +137,7 @@ function populateTargetSelect() {
   // Add scenes SECOND (need export processing)
   if (sceneData.scenes && sceneData.scenes.length > 0) {
     const sceneGroup = document.createElement('optgroup');
-    sceneGroup.label = 'Â­ÅŸÃ„Â¿ Three.js Scenes (Export Required)';
+    sceneGroup.label = '📦 Three.js Scenes (Export Required)';
     
     sceneData.scenes.forEach((scene, index) => {
       const option = document.createElement('option');
@@ -148,7 +168,7 @@ async function exportModel() {
   
   showMessage('Exporting...', 'info');
   exportBtn.disabled = true;
-  exportBtn.innerHTML = 'Â­ÅŸÃ´Ä Exporting<span class="loading"></span>';
+  exportBtn.innerHTML = '📦 Exporting<span class="loading"></span>';
   
   try {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
@@ -186,7 +206,9 @@ async function exportModel() {
       if (target.startsWith('model-')) {
         const modelIndex = parseInt(target.split('-')[1]);
         const model = sceneData.models[modelIndex];
-        if (model && model.url) {
+        if (model && model.filename) {
+          filename = model.filename;
+        } else if (model && model.url) {
           filename = model.url.split('/').pop().split('?')[0];
         } else {
           filename = `model-${Date.now()}.${format}`;
@@ -203,9 +225,9 @@ async function exportModel() {
       
       // Different message for direct downloads vs exports
       if (target.startsWith('model-')) {
-        showMessage(`Ã”Â£Ã´ Downloaded ${filename} successfully!`, 'success');
+        showMessage(`✅ Downloaded ${filename} successfully!`, 'success');
       } else {
-        showMessage(`Ã”Â£Ã´ Exported successfully as ${format.toUpperCase()}!`, 'success');
+        showMessage(`✅ Exported successfully as ${format.toUpperCase()}!`, 'success');
       }
     } else {
       throw new Error('No download URL received');
@@ -216,7 +238,7 @@ async function exportModel() {
     showMessage(`Export failed: ${error.message}`, 'error');
   } finally {
     exportBtn.disabled = false;
-    exportBtn.innerHTML = 'Â­ÅŸÃ´Ä Export Model';
+    exportBtn.innerHTML = '📦 Export Model';
   }
 }
 

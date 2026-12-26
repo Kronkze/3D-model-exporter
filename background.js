@@ -1,4 +1,4 @@
-// background.js - Service worker for downloads and storage
+// background.js - Service worker for model downloads
 
 console.log('[3D Exporter] Background service worker started');
 
@@ -39,40 +39,5 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
     
     return true; // Keep message channel open for async response
-  }
-  
-  if (message.type === 'SAVE_MODEL') {
-    // Save to storage
-    chrome.storage.local.get(['capturedModels'], (result) => {
-      const models = result.capturedModels || [];
-      models.push({
-        id: message.model.id,
-        size: message.model.size,
-        source: message.model.source,
-        url: message.model.url,
-        timestamp: message.model.timestamp,
-        filename: message.model.filename
-      });
-      
-      chrome.storage.local.set({ capturedModels: models }, () => {
-        console.log('[Background] Model metadata saved');
-        sendResponse({ success: true });
-      });
-    });
-    
-    return true;
-  }
-});
-
-// Update badge when models are captured
-chrome.storage.onChanged.addListener((changes, namespace) => {
-  if (changes.capturedModels) {
-    const count = changes.capturedModels.newValue?.length || 0;
-    if (count > 0) {
-      chrome.action.setBadgeText({ text: count.toString() });
-      chrome.action.setBadgeBackgroundColor({ color: '#4CAF50' });
-    } else {
-      chrome.action.setBadgeText({ text: '' });
-    }
   }
 });

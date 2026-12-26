@@ -77,11 +77,11 @@ function handleScan(sendResponse) {
     detail: { action: 'scan', requestId }
   }));
   
-  // Timeout after 5 seconds
+  // Timeout after 15 seconds (heavy React Three Fiber pages can take a while)
   setTimeout(() => {
     window.removeEventListener('meshgrab-response', responseHandler);
     sendResponse({ error: 'Scan timeout - page may not be using Three.js' });
-  }, 5000);
+  }, 15000);
 }
 
 // Handle export request
@@ -108,11 +108,11 @@ function handleExport(format, target, sendResponse) {
     detail: { action: 'export', format, target, requestId }
   }));
   
-  // Timeout after 10 seconds
+  // Timeout after 30 seconds (large models take time to encode)
   setTimeout(() => {
     window.removeEventListener('meshgrab-response', responseHandler);
     sendResponse({ error: 'Export timeout' });
-  }, 10000);
+  }, 30000);
 }
 
 // Generate unique request ID

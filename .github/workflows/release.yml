@@ -94,8 +94,12 @@ jobs:
         mkdir -p dist
         
         # Create ZIP with specific name
+        # background.js MUST be included: manifest.json declares it as the
+        # background.service_worker, and Chrome refuses to load the extension
+        # ("Failed to load background script") when it is missing.
         zip -r "dist/3D-Model-Exporter.zip" \
           manifest.json \
+          background.js \
           popup.html \
           popup.js \
           content.js \

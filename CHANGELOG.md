@@ -2,6 +2,18 @@
 
 All notable changes to 3D Model Exporter will be documented in this file.
 
+## [1.0.9] - 2026-12-27
+
+### Detection & Download Recovery
+
+- **FIXED**: Duplicate `loadedModels` / `modelCache` declarations caused a `SyntaxError`, which prevented `inject.js` from loading at all (models were no longer detected).
+- **FIXED**: Downloads returned a page-origin `blob:` URL, which the popup cannot download. Export now returns a `data:` URL.
+- **NEW**: Unified capture store covering all strategies — direct (`fetch`/XHR), nested (Worker), and Blob (`createObjectURL`).
+- **NEW**: Popup shows the detection strategy for each model (Direct URL / Worker / Blob).
+- **NEW**: Clear warnings for raw WebGL (no accessible scene graph) and CORS/opaque responses.
+- **CHANGED**: Minimal permissions — `permissions` reduced to `activeTab`, `scripting`, `downloads` (`storage` removed).
+- **CHANGED**: Extended scan/export timeouts for heavy React Three Fiber pages.
+
 ## [0.0.8] - 2024-12-26
 
 ### 🔧 Final WebGL Fix - 100% Working
