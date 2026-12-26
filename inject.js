@@ -3,7 +3,7 @@
 (function() {
   'use strict';
   
-  console.log('[3D Model Exporter v1.0.8] Inject script initializing...');
+  console.log('[3D Model Exporter v1.0.9] Inject script initializing...');
   
   // ========================================
   // MESHY.AI WORKER HOOKING (Priority #1)
