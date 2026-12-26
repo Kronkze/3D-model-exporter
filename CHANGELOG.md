@@ -2,6 +2,14 @@
 
 All notable changes to 3D Model Exporter will be documented in this file.
 
+## [1.1.1] - 2026-12-27
+
+### Save As Download Fix
+
+- **CHANGED**: Export now hands the model back as a page-origin `blob:` URL (created with the native `URL.createObjectURL` so it does not re-trigger the capture hook) instead of a `data:` URL. Very large models no longer fail against the `data:` URL length limit.
+- **CHANGED**: The popup downloads the returned URL directly with `chrome.downloads.download({ saveAs: true })`, so Chrome prompts for the save location again.
+- **REMOVED**: The unused background `DOWNLOAD_MODEL` handler and its `dataUrlToBlob` helper (the background worker now only persists captured-model metadata).
+
 ## [1.1.0] - 2026-12-27
 
 ### Page Stability Fix

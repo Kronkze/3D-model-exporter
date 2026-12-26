@@ -3,7 +3,7 @@
 (function() {
   'use strict';
   
-  console.log('[3D Model Exporter v1.1.0] Inject script initializing...');
+  console.log('[3D Model Exporter v1.1.1] Inject script initializing...');
   
   // ========================================
   // MESHY.AI WORKER HOOKING (Priority #1)
@@ -104,29 +104,6 @@
     return copy.buffer;
   }
 
-  // Convert raw bytes / a Blob into a data: URL (string). Using a data URL is
-  // important: a blob: URL created here belongs to the page origin and cannot
-  // be downloaded from the extension popup.
-  function bufferToDataURL(buffer, type) {
-    const bytes = new Uint8Array(buffer);
-    let binary = '';
-    const chunk = 0x8000;
-    for (let i = 0; i < bytes.length; i += chunk) {
-      binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
-    }
-    const mime = type === 'gltf' ? 'model/gltf+json' : 'model/gltf-binary';
-    return 'data:' + mime + ';base64,' + btoa(binary);
-  }
-
-  function blobToDataURL(blob) {
-    return new Promise((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(reader.result);
-      reader.onerror = () => reject(reader.error || new Error('Failed to read blob'));
-      reader.readAsDataURL(blob);
-    });
-  }
-
   // ========================================
   // WORKER HOOKING (GLB decrypted/loaded inside a Web Worker)
   // ========================================
@@ -210,9 +187,12 @@
   // ========================================
   // URL.createObjectURL HOOKING (Blob that is a GLB)
   // ========================================
+  // Keep the native function so our own export code can create blob URLs
+  // without re-triggering the capture hook below.
+  const nativeCreateObjectURL = URL.createObjectURL.bind(URL);
+
   (function installObjectURLHook() {
     try {
-      const originalCreateObjectURL = URL.createObjectURL;
       URL.createObjectURL = function(blob) {
         try {
           if (blob instanceof Blob && blob.size >= 4) {
@@ -232,7 +212,7 @@
         } catch (e) {
           console.error('[3D Model Exporter] createObjectURL hook error:', e);
         }
-        return originalCreateObjectURL.call(this, blob);
+        return nativeCreateObjectURL(blob);
       };
       console.log('[3D Model Exporter] ✅ createObjectURL hook installed');
     } catch (e) {
@@ -1378,17 +1358,15 @@
         throw new Error('Model not found (reload the page and capture it again)');
       }
       
-      // We keep the original bytes, so hand back a data: URL the popup can
-      // download. A blob: URL created here belongs to the page origin and
-      // cannot be downloaded from the extension popup.
-      if (modelData.buffer) {
-        return bufferToDataURL(modelData.buffer, modelData.type);
+      // Hand back a blob: URL for the original file. The native createObjectURL
+      // is used so this does not re-trigger the capture hook above.
+      const blob = modelData.blob || (modelData.buffer
+        ? new Blob([modelData.buffer], { type: modelData.type === 'gltf' ? 'model/gltf+json' : 'model/gltf-binary' })
+        : null);
+      if (!blob) {
+        throw new Error('Model data not available for export');
       }
-      if (modelData.blob) {
-        return await blobToDataURL(modelData.blob);
-      }
-
-      throw new Error('Model data not available for export');
+      return nativeCreateObjectURL(blob);
     } else {
       throw new Error('Invalid export target');
     }
@@ -1407,8 +1385,8 @@
       throw new Error('Unsupported format');
     }
     
-    // Hand back a data: URL (blob: URLs are not downloadable from the popup).
-    return await blobToDataURL(blob);
+    // Hand back a blob: URL the popup can download with the Save As dialog.
+    return nativeCreateObjectURL(blob);
   }
   
   // Load Three.js exporters
