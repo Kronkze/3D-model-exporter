@@ -26,7 +26,7 @@ document.addEventListener('DOMContentLoaded', () => {
 async function scanPage() {
   showMessage('Scanning page...', 'info');
   scanBtn.disabled = true;
-  scanBtn.innerHTML = '­şöı Scanning<span class="loading"></span>';
+  scanBtn.innerHTML = 'Â­ÅŸÃ¶Ä± Scanning<span class="loading"></span>';
   
   try {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
@@ -57,7 +57,7 @@ async function scanPage() {
     updateUI(sceneData);
     
     if (sceneData.scenes.length > 0 || sceneData.models.length > 0) {
-      showMessage('Ô£ô 3D content detected!', 'success');
+      showMessage('Ã”Â£Ã´ 3D content detected!', 'success');
       exportBtn.disabled = false;
       targetSelect.disabled = false;
       populateTargetSelect();
@@ -70,7 +70,7 @@ async function scanPage() {
     showMessage(`Error: ${error.message}`, 'error');
   } finally {
     scanBtn.disabled = false;
-    scanBtn.innerHTML = '­şöı Scan Page';
+    scanBtn.innerHTML = 'Â­ÅŸÃ¶Ä± Scan Page';
   }
 }
 
@@ -99,7 +99,7 @@ function populateTargetSelect() {
   // Add network-captured models FIRST (Tripo.ai style - direct download)
   if (sceneData.models && sceneData.models.length > 0) {
     const networkGroup = document.createElement('optgroup');
-    networkGroup.label = '­şôĞ Captured Models (Direct Download)';
+    networkGroup.label = 'Â­ÅŸÃ´Ä Captured Models (Direct Download)';
     
     sceneData.models.forEach((model, index) => {
       const option = document.createElement('option');
@@ -117,7 +117,7 @@ function populateTargetSelect() {
   // Add scenes SECOND (need export processing)
   if (sceneData.scenes && sceneData.scenes.length > 0) {
     const sceneGroup = document.createElement('optgroup');
-    sceneGroup.label = '­şÄ¿ Three.js Scenes (Export Required)';
+    sceneGroup.label = 'Â­ÅŸÃ„Â¿ Three.js Scenes (Export Required)';
     
     sceneData.scenes.forEach((scene, index) => {
       const option = document.createElement('option');
@@ -148,7 +148,7 @@ async function exportModel() {
   
   showMessage('Exporting...', 'info');
   exportBtn.disabled = true;
-  exportBtn.innerHTML = '­şôĞ Exporting<span class="loading"></span>';
+  exportBtn.innerHTML = 'Â­ÅŸÃ´Ä Exporting<span class="loading"></span>';
   
   try {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
@@ -203,9 +203,9 @@ async function exportModel() {
       
       // Different message for direct downloads vs exports
       if (target.startsWith('model-')) {
-        showMessage(`Ô£ô Downloaded ${filename} successfully!`, 'success');
+        showMessage(`Ã”Â£Ã´ Downloaded ${filename} successfully!`, 'success');
       } else {
-        showMessage(`Ô£ô Exported successfully as ${format.toUpperCase()}!`, 'success');
+        showMessage(`Ã”Â£Ã´ Exported successfully as ${format.toUpperCase()}!`, 'success');
       }
     } else {
       throw new Error('No download URL received');
@@ -216,7 +216,7 @@ async function exportModel() {
     showMessage(`Export failed: ${error.message}`, 'error');
   } finally {
     exportBtn.disabled = false;
-    exportBtn.innerHTML = '­şôĞ Export Model';
+    exportBtn.innerHTML = 'Â­ÅŸÃ´Ä Export Model';
   }
 }
 

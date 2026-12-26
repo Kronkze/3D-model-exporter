@@ -29,7 +29,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           console.error('[Background] Download error:', chrome.runtime.lastError);
           sendResponse({ success: false, error: chrome.runtime.lastError.message });
         } else {
-          console.log('[Background] ✅ Download started:', downloadId);
+          console.log('[Background] âœ… Download started:', downloadId);
           sendResponse({ success: true, downloadId: downloadId });
         }
       });
