@@ -9,105 +9,220 @@
   // MESHY.AI WORKER HOOKING (Priority #1)
   // ========================================
   
-  const isMeshyAI = window.location.hostname.includes('meshy.ai');
-  const capturedGLBModels = [];
-  
-  if (isMeshyAI) {
-    console.log('[Meshy:WORKER] Meshy.ai detected - installing Worker hooks');
-    
-    const OriginalWorker = window.Worker;
-    
-    window.Worker = new Proxy(OriginalWorker, {
-      construct(target, args) {
-        const worker = new target(...args);
-        const workerURL = args[0];
-        
-        console.log('[Meshy:WORKER] 🔧 Worker created:', workerURL);
-        
-        // Track handlers
-        let userHandler = null;
-        
-        Object.defineProperty(worker, 'onmessage', {
-          get() {
-            return userHandler;
-          },
-          set(handler) {
-            console.log('[Meshy:WORKER] onmessage setter called');
-            userHandler = handler;
-            
-            const inspectorWrapper = function(event) {
-              try {
-                // OUR inspection code
-                if (event.data && event.data instanceof ArrayBuffer) {
-                  console.log('[Meshy:WORKER] ✅ ArrayBuffer detected:', event.data.byteLength, 'bytes');
-                  
-                  const view = new Uint8Array(event.data, 0, Math.min(4, event.data.byteLength));
-                  const signature = String.fromCharCode(...view);
-                  
-                  if (signature === 'glTF') {
-                    console.log('[Meshy:CAPTURE] ✅✅✅ GLB FILE CAPTURED from Worker!');
-                    const copy = event.data.slice(0);
-                    
-                    // Store GLB
-                    const model = {
-                      id: Date.now() + '_' + Math.random().toString(36).substr(2, 9),
-                      buffer: copy,
-                      size: copy.byteLength,
-                      source: 'worker-decrypt',
-                      timestamp: Date.now(),
-                      filename: `meshy_model_${Date.now()}.glb`
-                    };
-                    
-                    capturedGLBModels.push(model);
-                    console.log(`[Meshy:CAPTURE] ✅ Model #${capturedGLBModels.length} captured!`);
-                    
-                    // Notify content script
-                    window.postMessage({
-                      type: 'MODEL_CAPTURED',
-                      model: {
-                        id: model.id,
-                        size: model.size,
-                        source: model.source,
-                        timestamp: model.timestamp,
-                        filename: model.filename
-                      }
-                    }, '*');
+  // ========================================
+  // CAPTURE STORE (unified: worker + network + createObjectURL)
+  // ========================================
+  // Every captured payload keeps its raw bytes (ArrayBuffer and/or Blob) plus
+  // the metadata the popup needs. Keeping the bytes here is what allows the
+  // extension to download the *original* model file instead of re-exporting it.
+  const loadedModels = [];
+  const modelCache = new Map(); // Prevent duplicate captures by URL
+  let captureSeq = 0;
+
+  function buildFilename(url, source) {
+    if (url) {
+      try {
+        const name = url.split('/').pop().split('?')[0];
+        if (name) return name;
+      } catch (e) { /* ignore */ }
+    }
+    return `${source || 'model'}_${Date.now()}.glb`;
+  }
+
+  // JSON-safe view of a captured model (no ArrayBuffer/Blob) for messaging.
+  function metaOf(model) {
+    return {
+      id: model.id,
+      size: model.size,
+      source: model.source,
+      url: model.url || null,
+      type: model.type || 'glb',
+      timestamp: model.timestamp,
+      filename: model.filename
+    };
+  }
+
+  function storeCapturedModel({ buffer = null, blob = null, size = null, source, url = null, type = null, filename = null }) {
+    if (url && modelCache.has(url)) {
+      return modelCache.get(url);
+    }
+
+    const model = {
+      id: 'cap-' + (++captureSeq),
+      buffer,
+      blob,
+      size: size != null ? size : (buffer ? buffer.byteLength : (blob ? blob.size : 0)),
+      source: source || 'unknown',
+      url: url || null,
+      type: type || 'glb',
+      timestamp: Date.now(),
+      filename: filename || buildFilename(url, source)
+    };
+
+    loadedModels.push(model);
+    if (url) modelCache.set(url, model);
+
+    console.log(`[3D Model Exporter] Captured model #${loadedModels.length} (${model.source}) ${model.filename} ${(model.size / 1024).toFixed(1)} KB`);
+
+    try {
+      window.postMessage({ type: 'MODEL_CAPTURED', model: metaOf(model) }, '*');
+    } catch (e) { /* ignore */ }
+
+    return model;
+  }
+
+  // GLB files start with the ASCII magic "glTF".
+  function isGLBBuffer(buffer) {
+    try {
+      if (!buffer || buffer.byteLength < 4) return false;
+      const view = new Uint8Array(buffer, 0, 4);
+      return view[0] === 0x67 && view[1] === 0x6c && view[2] === 0x54 && view[3] === 0x46;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  // Convert raw bytes / a Blob into a data: URL (string). Using a data URL is
+  // important: a blob: URL created here belongs to the page origin and cannot
+  // be downloaded from the extension popup.
+  function bufferToDataURL(buffer, type) {
+    const bytes = new Uint8Array(buffer);
+    let binary = '';
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+      binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+    }
+    const mime = type === 'gltf' ? 'model/gltf+json' : 'model/gltf-binary';
+    return 'data:' + mime + ';base64,' + btoa(binary);
+  }
+
+  function blobToDataURL(blob) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result);
+      reader.onerror = () => reject(reader.error || new Error('Failed to read blob'));
+      reader.readAsDataURL(blob);
+    });
+  }
+
+  // ========================================
+  // WORKER HOOKING (GLB decrypted/loaded inside a Web Worker)
+  // ========================================
+  (function installWorkerHook() {
+    try {
+      const OriginalWorker = window.Worker;
+      if (!OriginalWorker) return;
+
+      window.Worker = new Proxy(OriginalWorker, {
+        construct(target, args) {
+          const worker = new target(...args);
+          const workerURL = args[0];
+
+          console.log('[3D Model Exporter] 🔧 Worker created:', workerURL);
+
+          let userHandler = null;
+
+          const inspect = function(event) {
+            try {
+              const data = event && event.data;
+              if (data instanceof ArrayBuffer) {
+                if (isGLBBuffer(data)) {
+                  storeCapturedModel({ buffer: data.slice(0), source: 'worker-decrypt' });
+                }
+              } else if (data && typeof data === 'object') {
+                for (const key in data) {
+                  const val = data[key];
+                  if (val instanceof ArrayBuffer && isGLBBuffer(val)) {
+                    storeCapturedModel({ buffer: val.slice(0), source: 'worker-nested' });
                   }
                 }
-              } catch (e) {
-                console.error('[Meshy:WORKER] Hook error:', e);
               }
-              
-              // ALWAYS call the original handler
-              if (userHandler) {
-                try {
-                  return userHandler.call(worker, event);
-                } catch (e) {
-                  console.error('[Meshy:WORKER] User handler error:', e);
-                  throw e;
-                }
+            } catch (e) {
+              console.error('[3D Model Exporter] Worker inspect error:', e);
+            }
+          };
+
+          const protoDescriptor = Object.getOwnPropertyDescriptor(Worker.prototype, 'onmessage');
+
+          Object.defineProperty(worker, 'onmessage', {
+            get() {
+              return userHandler;
+            },
+            set(handler) {
+              userHandler = handler;
+              const wrapped = function(event) {
+                inspect(event);
+                if (userHandler) return userHandler.call(worker, event);
+              };
+              if (protoDescriptor && protoDescriptor.set) {
+                protoDescriptor.set.call(worker, wrapped);
+              }
+            },
+            configurable: true,
+            enumerable: true
+          });
+
+          // Capture handlers registered via addEventListener('message').
+          const originalAddEventListener = worker.addEventListener.bind(worker);
+          worker.addEventListener = function(type, listener, options) {
+            if (type === 'message' && typeof listener === 'function') {
+              const wrapped = function(event) {
+                inspect(event);
+                return listener.call(this, event);
+              };
+              return originalAddEventListener(type, wrapped, options);
+            }
+            return originalAddEventListener(type, listener, options);
+          };
+
+          return worker;
+        }
+      });
+
+      console.log('[3D Model Exporter] ✅ Worker hook installed');
+    } catch (e) {
+      console.error('[3D Model Exporter] Worker hook failed:', e);
+    }
+  })();
+
+  // ========================================
+  // URL.createObjectURL HOOKING (Blob that is a GLB)
+  // ========================================
+  (function installObjectURLHook() {
+    try {
+      const originalCreateObjectURL = URL.createObjectURL;
+      URL.createObjectURL = function(blob) {
+        try {
+          if (blob instanceof Blob && blob.size >= 4) {
+            // Only read the full blob when the magic bytes say it is a GLB.
+            const headReader = new FileReader();
+            headReader.onload = function(e) {
+              if (isGLBBuffer(e.target.result)) {
+                const reader = new FileReader();
+                reader.onload = function(ev) {
+                  storeCapturedModel({ buffer: ev.target.result, blob, size: blob.size, source: 'createObjectURL' });
+                };
+                reader.readAsArrayBuffer(blob);
               }
             };
-            
-            // Set the wrapper
-            Object.getOwnPropertyDescriptor(Worker.prototype, 'onmessage').set.call(worker, inspectorWrapper);
-          },
-          configurable: true,
-          enumerable: true
-        });
-        
-        return worker;
-      }
-    });
-    
-    console.log('[Meshy:WORKER] ✅ Worker Proxy installed');
-  }
+            headReader.readAsArrayBuffer(blob.slice(0, 4));
+          }
+        } catch (e) {
+          console.error('[3D Model Exporter] createObjectURL hook error:', e);
+        }
+        return originalCreateObjectURL.call(this, blob);
+      };
+      console.log('[3D Model Exporter] ✅ createObjectURL hook installed');
+    } catch (e) {
+      console.error('[3D Model Exporter] createObjectURL hook failed:', e);
+    }
+  })();
   
   // Listen for download requests
   window.addEventListener('message', (event) => {
-    if (event.data && event.data.type === 'DOWNLOAD_MODEL' && isMeshyAI) {
+    if (event.data && event.data.type === 'DOWNLOAD_MODEL') {
       const modelId = event.data.modelId;
-      const model = capturedGLBModels.find(m => m.id === modelId);
+      const model = loadedModels.find(m => m.id === modelId);
       
       if (model) {
         console.log('[Meshy:CAPTURE] Download request for model:', modelId);
@@ -124,17 +239,11 @@
       } else {
         console.error('[Meshy:CAPTURE] ❌ Model not found:', modelId);
       }
-    } else if (event.data && event.data.type === 'GET_MODELS' && isMeshyAI) {
+    } else if (event.data && event.data.type === 'GET_MODELS') {
       // Send model list
       window.postMessage({
         type: 'MODELS_LIST',
-        models: capturedGLBModels.map(m => ({
-          id: m.id,
-          size: m.size,
-          source: m.source,
-          timestamp: m.timestamp,
-          filename: m.filename
-        }))
+        models: loadedModels.map(metaOf)
       }, '*');
     }
   });
@@ -153,9 +262,8 @@
     shadowRoots: []
   };
   
-  // Track loaded model files with enhanced metadata
-  const loadedModels = [];
-  const modelCache = new Map(); // Prevent duplicates
+  // Captured models are tracked in the unified capture store defined at the
+  // top of this file (loadedModels / modelCache).
   
   // Anti-detection bypass flags
   let bypassActive = false;
@@ -234,7 +342,7 @@
       return {
         canvasCount: canvases.length,
         scenes: [],
-        models: loadedModels,
+        models: loadedModels.map(metaOf),
         totalMeshes: 0,
         networkModels: loadedModels.length
       };
@@ -267,7 +375,7 @@
     return {
       canvasCount: canvases.length,
       scenes: sceneData,
-      models: loadedModels,
+      models: loadedModels.map(metaOf),
       totalMeshes,
       networkModels: loadedModels.length
     };
@@ -1232,11 +1340,16 @@
         throw new Error('Model not found');
       }
       
-      // If we have the original file, download it directly
-      if (modelData.blob) {
-        return URL.createObjectURL(modelData.blob);
+      // We keep the original bytes, so hand back a data: URL the popup can
+      // download. A blob: URL created here belongs to the page origin and
+      // cannot be downloaded from the extension popup.
+      if (modelData.buffer) {
+        return bufferToDataURL(modelData.buffer, modelData.type);
       }
-      
+      if (modelData.blob) {
+        return await blobToDataURL(modelData.blob);
+      }
+
       throw new Error('Model data not available for export');
     } else {
       throw new Error('Invalid export target');
@@ -1256,8 +1369,8 @@
       throw new Error('Unsupported format');
     }
     
-    // Create download URL
-    return URL.createObjectURL(blob);
+    // Hand back a data: URL (blob: URLs are not downloadable from the popup).
+    return await blobToDataURL(blob);
   }
   
   // Load Three.js exporters
@@ -1405,25 +1518,14 @@
       
       // Check if this is a 3D model file
       if (isModelFile(url)) {
-        console.log('[3D Model Exporter] Ã”Â£Ã  MODEL FILE DETECTED:', url);
+        console.log('[3D Model Exporter] MODEL FILE DETECTED:', url);
         try {
-          const blob = await clonedResponse.blob();
-          const model = {
-            url,
-            blob,
-            type: getModelType(url),
-            timestamp: Date.now(),
-            size: blob.size
-          };
-          loadedModels.push(model);
-          
-          // Prevent duplicates
-          if (!modelCache.has(url)) {
-            modelCache.set(url, model);
-            console.log(`[3D Model Exporter] Ã”Â£Ã  Captured model: ${url} (${(blob.size / 1024 / 1024).toFixed(2)} MB)`);
+          const buffer = await clonedResponse.arrayBuffer();
+          if (isGLBBuffer(buffer) || getModelType(url) === 'gltf') {
+            storeCapturedModel({ buffer, source: 'fetch', url, type: getModelType(url) });
           }
         } catch (e) {
-          console.error('[3D Model Exporter] Ã”Ã˜Ã® Failed to capture model:', e);
+          console.error('[3D Model Exporter] Failed to capture model:', e);
         }
       }
       
@@ -1447,26 +1549,21 @@
     
     XMLHttpRequest.prototype.send = function(...args) {
       if (isModelFile(this._meshgrab_url)) {
-        console.log('[3D Model Exporter] Ã”Â£Ã  XHR MODEL FILE:', this._meshgrab_url);
+        console.log('[3D Model Exporter] XHR MODEL FILE:', this._meshgrab_url);
         this.addEventListener('load', function() {
           if (this.status === 200) {
             try {
-              const blob = new Blob([this.response]);
-              const model = {
-                url: this._meshgrab_url,
-                blob,
-                type: getModelType(this._meshgrab_url),
-                timestamp: Date.now(),
-                size: blob.size
-              };
-              
-              if (!modelCache.has(this._meshgrab_url)) {
-                loadedModels.push(model);
-                modelCache.set(this._meshgrab_url, model);
-                console.log(`[3D Model Exporter] Ã”Â£Ã  Captured XHR model: ${this._meshgrab_url} (${(blob.size / 1024 / 1024).toFixed(2)} MB)`);
+              const url = this._meshgrab_url;
+              const type = getModelType(url);
+              if (this.response instanceof Blob) {
+                storeCapturedModel({ blob: this.response, size: this.response.size, source: 'xhr', url, type });
+              } else if (this.response instanceof ArrayBuffer) {
+                if (isGLBBuffer(this.response) || type === 'gltf') {
+                  storeCapturedModel({ buffer: this.response, source: 'xhr', url, type });
+                }
               }
             } catch (e) {
-              console.error('[3D Model Exporter] Ã”Ã˜Ã® Failed to capture XHR model:', e);
+              console.error('[3D Model Exporter] Failed to capture XHR model:', e);
             }
           }
         });

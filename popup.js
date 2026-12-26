@@ -79,7 +79,7 @@ function updateUI(data) {
   updateStatusValue(canvasCountEl, data.canvasCount);
   updateStatusValue(sceneCountEl, data.scenes.length);
   updateStatusValue(meshCountEl, data.totalMeshes);
-  updateStatusValue(modelCountEl, data.models.length + (data.networkModels || 0));
+  updateStatusValue(modelCountEl, data.models.length);
   
   // Show network models count if different
   if (data.networkModels && data.networkModels > 0) {
@@ -104,10 +104,12 @@ function populateTargetSelect() {
     sceneData.models.forEach((model, index) => {
       const option = document.createElement('option');
       option.value = `model-${index}`;
-      const filename = model.url.split('/').pop().split('?')[0] || 'model';
+      const filename = model.filename
+        || (model.url ? model.url.split('/').pop().split('?')[0] : '')
+        || `model-${index + 1}.${model.type || 'glb'}`;
       const sizeKB = model.size ? ` (${(model.size / 1024).toFixed(2)} KB)` : '';
       option.textContent = `${filename}${sizeKB}`;
-      option.title = model.url;
+      option.title = model.url || filename;
       networkGroup.appendChild(option);
     });
     
@@ -186,7 +188,9 @@ async function exportModel() {
       if (target.startsWith('model-')) {
         const modelIndex = parseInt(target.split('-')[1]);
         const model = sceneData.models[modelIndex];
-        if (model && model.url) {
+        if (model && model.filename) {
+          filename = model.filename;
+        } else if (model && model.url) {
           filename = model.url.split('/').pop().split('?')[0];
         } else {
           filename = `model-${Date.now()}.${format}`;
