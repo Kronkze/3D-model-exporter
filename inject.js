@@ -1648,18 +1648,6 @@
     }
   }
   
-  // Check if URL is a model file
-  function isModelFile(url) {
-    if (!url) return false;
-    const lowerUrl = url.toLowerCase();
-    return lowerUrl.endsWith('.glb') || 
-           lowerUrl.endsWith('.gltf') || 
-           lowerUrl.endsWith('.obj') ||
-           lowerUrl.endsWith('.fbx') ||
-           lowerUrl.includes('.glb?') ||
-           lowerUrl.includes('.gltf?');
-  }
-  
   // Get model type from URL
   function getModelType(url) {
     if (!url) return 'unknown';
@@ -1673,65 +1661,3 @@
   
   console.log('[3D Model Exporter] Inject script ready');
 })();
-
-
-  // ==================== ADVANCED PROTECTION BYPASS ====================
-  
-  // Monitor DOM for dynamically added canvases
-  function observeDOMChanges() {
-    try {
-      const observer = new MutationObserver((mutations) => {
-        for (const mutation of mutations) {
-          for (const node of mutation.addedNodes) {
-            if (node.nodeName === 'CANVAS') {
-              console.log('[3D Model Exporter] Â­ÅŸÃ¥Ã² New canvas detected dynamically');
-              detectedData.canvases.push(node);
-            }
-            
-            if (node.nodeName === 'IFRAME') {
-              console.log('[3D Model Exporter] Â­ÅŸÃ¥Ã² New iframe detected');
-              setTimeout(() => {
-                try {
-                  const iframeDoc = node.contentDocument || node.contentWindow?.document;
-                  if (iframeDoc) {
-                    const canvases = iframeDoc.querySelectorAll('canvas');
-                    canvases.forEach(c => detectedData.nestedCanvases.push({ type: 'iframe', canvas: c }));
-                  }
-                } catch (e) {
-                  console.debug('[3D Model Exporter] Cross-origin iframe');
-                }
-              }, 1000);
-            }
-          }
-        }
-      });
-      
-      observer.observe(document.body, {
-        childList: true,
-        subtree: true
-      });
-      
-      console.log('[3D Model Exporter] Ã”Â£Ã´ DOM observer active');
-    } catch (e) {
-      console.error('[3D Model Exporter] Failed to setup DOM observer:', e);
-    }
-  }
-  
-  // Break iframe sandbox restrictions
-  function breakIframeSandbox() {
-    try {
-      if (window.self !== window.top) {
-        console.log('[3D Model Exporter] Â­ÅŸÃ´Ä Running inside iframe');
-        
-        try {
-          if (window.parent.THREE) {
-            console.log('[3D Model Exporter] Ã”Â£Ã´ Found THREE.js in parent window');
-          }
-        } catch (e) {
-          console.log('[3D Model Exporter] Ã”ÃœÃ¡Â´Â©Ã… Cross-origin iframe restriction');
-        }
-      }
-    } catch (e) {
-      console.debug('[3D Model Exporter] Iframe check error:', e);
-    }
-  }
