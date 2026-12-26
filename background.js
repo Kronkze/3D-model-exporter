@@ -8,15 +8,20 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     console.log('[Background] Download request received:', message.filename);
     
     try {
-      // Create Blob from ArrayBuffer
-      const blob = new Blob([message.buffer], { type: 'model/gltf-binary' });
-      const url = URL.createObjectURL(blob);
+      // Convert ArrayBuffer to base64 data URL (Service Worker compatible)
+      const bytes = new Uint8Array(message.buffer);
+      let binary = '';
+      for (let i = 0; i < bytes.byteLength; i++) {
+        binary += String.fromCharCode(bytes[i]);
+      }
+      const base64 = btoa(binary);
+      const dataUrl = 'data:model/gltf-binary;base64,' + base64;
       
-      console.log('[Background] Blob URL created:', url);
+      console.log('[Background] Data URL created, size:', message.buffer.byteLength);
       
       // Download file with saveAs dialog
       chrome.downloads.download({
-        url: url,
+        url: dataUrl,
         filename: message.filename || `model_${Date.now()}.glb`,
         saveAs: true  // This opens the "Save As" dialog
       }, (downloadId) => {
@@ -24,14 +29,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           console.error('[Background] Download error:', chrome.runtime.lastError);
           sendResponse({ success: false, error: chrome.runtime.lastError.message });
         } else {
-          console.log('[Background] âœ… Download started:', downloadId);
+          console.log('[Background] ✅ Download started:', downloadId);
           sendResponse({ success: true, downloadId: downloadId });
-          
-          // Clean up object URL after download starts
-          setTimeout(() => {
-            URL.revokeObjectURL(url);
-            console.log('[Background] Blob URL revoked');
-          }, 10000);
         }
       });
     } catch (error) {
