@@ -3,7 +3,7 @@
 (function() {
   'use strict';
   
-  console.log('[3D Model Exporter v1.0.9] Inject script initializing...');
+  console.log('[3D Model Exporter v1.1.0] Inject script initializing...');
   
   // ========================================
   // MESHY.AI WORKER HOOKING (Priority #1)
@@ -72,15 +72,36 @@
     return model;
   }
 
+  // Normalize the raw model bytes to a Uint8Array view. Accepts both a plain
+  // ArrayBuffer and a typed-array view (Uint8Array, DataView, ...): some
+  // decoders hand the decrypted model back as a Uint8Array rather than an
+  // ArrayBuffer.
+  function toUint8(bytes) {
+    if (bytes instanceof Uint8Array) return bytes;
+    if (ArrayBuffer.isView(bytes)) {
+      return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    }
+    return new Uint8Array(bytes);
+  }
+
   // GLB files start with the ASCII magic "glTF".
-  function isGLBBuffer(buffer) {
+  function isGLBBuffer(bytes) {
     try {
-      if (!buffer || buffer.byteLength < 4) return false;
-      const view = new Uint8Array(buffer, 0, 4);
+      if (!bytes || bytes.byteLength < 4) return false;
+      const view = toUint8(bytes);
       return view[0] === 0x67 && view[1] === 0x6c && view[2] === 0x54 && view[3] === 0x46;
     } catch (e) {
       return false;
     }
+  }
+
+  // Independent ArrayBuffer copy of the given bytes, so the stored model is not
+  // affected when the page detaches or reuses its buffer.
+  function copyToArrayBuffer(bytes) {
+    const view = toUint8(bytes);
+    const copy = new Uint8Array(view.byteLength);
+    copy.set(view);
+    return copy.buffer;
   }
 
   // Convert raw bytes / a Blob into a data: URL (string). Using a data URL is
@@ -126,15 +147,15 @@
           const inspect = function(event) {
             try {
               const data = event && event.data;
-              if (data instanceof ArrayBuffer) {
+              if (data instanceof ArrayBuffer || ArrayBuffer.isView(data)) {
                 if (isGLBBuffer(data)) {
-                  storeCapturedModel({ buffer: data.slice(0), source: 'worker-decrypt' });
+                  storeCapturedModel({ buffer: copyToArrayBuffer(data), source: 'worker-decrypt' });
                 }
               } else if (data && typeof data === 'object') {
                 for (const key in data) {
                   const val = data[key];
-                  if (val instanceof ArrayBuffer && isGLBBuffer(val)) {
-                    storeCapturedModel({ buffer: val.slice(0), source: 'worker-nested' });
+                  if ((val instanceof ArrayBuffer || ArrayBuffer.isView(val)) && isGLBBuffer(val)) {
+                    storeCapturedModel({ buffer: copyToArrayBuffer(val), source: 'worker-nested' });
                   }
                 }
               }
@@ -160,7 +181,7 @@
               }
             },
             configurable: true,
-            enumerable: true
+            enumerable: false
           });
 
           // Capture handlers registered via addEventListener('message').
@@ -266,14 +287,10 @@
   // Captured models are tracked in the unified capture store defined at the
   // top of this file (loadedModels / modelCache).
   
-  // Anti-detection bypass flags
-  let bypassActive = false;
   
   // Hook into fetch and XMLHttpRequest to capture model loads (Priority #1)
   interceptNetworkRequests();
   
-  // Disable anti-debugging measures (WebGL Safe Mode)
-  disableAntiDebugProtection();
   
   // Hook into Three.js if available
   hookThreeJS();
@@ -284,29 +301,32 @@
   // Break out of iframe sandboxing if needed
   breakIframeSandbox();
   
-  // Listen for requests from content script
-  window.addEventListener('meshgrab-request', async (event) => {
-    const { action, requestId, format, target } = event.detail;
-    
-    try {
-      if (action === 'scan') {
-        const data = await scanPage();
-        sendResponse(requestId, 'scanResponse', { data });
-      } else if (action === 'export') {
-        const downloadUrl = await exportModel(format, target);
-        sendResponse(requestId, 'exportResponse', { downloadUrl });
-      }
-    } catch (error) {
-      console.error('[3D Model Exporter] Error:', error);
-      sendResponse(requestId, action + 'Response', { error: error.message });
+  // Listen for requests from the content script (ISOLATED world).
+  // We use window.postMessage instead of CustomEvent: postMessage reliably
+  // crosses the ISOLATED <-> MAIN world boundary, whereas CustomEvent `detail`
+  // does not reach the other world in current Chrome (which made scan/export
+  // always time out).
+  window.addEventListener('message', (event) => {
+    if (event.source !== window) return;
+    const data = event.data;
+    if (!data || data.__meshgrab !== 'req') return;
+
+    if (data.action === 'scan') {
+      scanPage().then(
+        (result) => sendResponse(data.requestId, 'scanResponse', { data: result }),
+        (error) => sendResponse(data.requestId, 'scanResponse', { error: error.message })
+      );
+    } else if (data.action === 'export') {
+      exportModel(data.format, data.target).then(
+        (downloadUrl) => sendResponse(data.requestId, 'exportResponse', { downloadUrl }),
+        (error) => sendResponse(data.requestId, 'exportResponse', { error: error.message })
+      );
     }
   });
   
-  // Send response back to content script
-  function sendResponse(requestId, action, data) {
-    window.dispatchEvent(new CustomEvent('meshgrab-response', {
-      detail: { requestId, action, ...data }
-    }));
+  // Send a response back to the content script.
+  function sendResponse(requestId, action, payload) {
+    window.postMessage({ __meshgrab: 'res', requestId, action, ...payload }, '*');
   }
 
   // Human-readable warnings describing why extraction may be limited.
@@ -1350,12 +1370,12 @@
       if (!exportObject) {
         throw new Error('Scene not found');
       }
-    } else if (target.startsWith('model-')) {
-      const index = parseInt(target.split('-')[1]);
-      const modelData = loadedModels[index];
+    } else if (target.startsWith('id:')) {
+      const id = target.slice(3);
+      const modelData = loadedModels.find(m => m.id === id);
       
       if (!modelData) {
-        throw new Error('Model not found');
+        throw new Error('Model not found (reload the page and capture it again)');
       }
       
       // We keep the original bytes, so hand back a data: URL the popup can
@@ -1397,16 +1417,19 @@
       return; // Already loaded
     }
     
-    // Request exporter scripts from content script
+    // Request exporter scripts from the content script (ISOLATED world) over
+    // window.postMessage.
     return new Promise((resolve, reject) => {
       const requestId = `load-${Date.now()}`;
       
       const responseHandler = (event) => {
-        if (event.detail.requestId === requestId && event.detail.action === 'exportersLoaded') {
-          window.removeEventListener('meshgrab-exporters', responseHandler);
+        if (event.source !== window) return;
+        const data = event.data;
+        if (data && data.__meshgrab === 'res' && data.requestId === requestId && data.action === 'exportersLoaded') {
+          window.removeEventListener('message', responseHandler);
           
-          if (event.detail.error) {
-            reject(new Error(event.detail.error));
+          if (data.error) {
+            reject(new Error(data.error));
           } else {
             console.log('[3D Model Exporter] Exporters loaded');
             resolve();
@@ -1414,16 +1437,14 @@
         }
       };
       
-      window.addEventListener('meshgrab-exporters', responseHandler);
+      window.addEventListener('message', responseHandler);
       
       // Request exporters
-      window.dispatchEvent(new CustomEvent('meshgrab-load-exporters', {
-        detail: { requestId }
-      }));
+      window.postMessage({ __meshgrab: 'req', action: 'load-exporters', requestId }, '*');
       
       // Timeout after 5 seconds
       setTimeout(() => {
-        window.removeEventListener('meshgrab-exporters', responseHandler);
+        window.removeEventListener('message', responseHandler);
         reject(new Error('Timeout loading exporters'));
       }, 5000);
     });
@@ -1476,6 +1497,7 @@
   }
   
   // Hook into Three.js constructor to track scenes
+  let threeJSRetries = 0;
   function hookThreeJS() {
     // Use Three.js official devtools API (non-invasive approach)
     // See: https://github.com/mrdoob/three.js/blob/dev/devtools/README.md
@@ -1510,8 +1532,11 @@
       console.log('[3D Model Exporter] Ã”Â£Ã´ Three.js already loaded (passive detection)');
       // Don't hook or modify - just note it's available
     } else {
-      // Three.js not loaded yet, try again later
-      setTimeout(hookThreeJS, 500);
+      // Three.js not loaded yet: retry a bounded number of times so we do not
+      // leave a permanent polling timer running on pages that never load Three.js.
+      if (threeJSRetries++ < 20) {
+        setTimeout(hookThreeJS, 500);
+      }
     }
   }
   
@@ -1621,92 +1646,6 @@
            lowerUrl.includes('meshy') && lowerUrl.includes('.glb') ||
            lowerUrl.includes('meshy') && lowerUrl.includes('.gltf') ||
            (lowerUrl.includes('3d') && (lowerUrl.includes('.bin') || lowerUrl.includes('.buffer')));
-  }
-  
-  // Disable anti-debugging protection
-  function disableAntiDebugProtection() {
-    try {
-      console.log('[3D Model Exporter] Â­ÅŸÃ¸Ã­Â´Â©Ã… Disabling anti-debug protections...');
-      
-      // 1. Disable debugger statements
-      const originalFunction = Function;
-      window.Function = function(...args) {
-        const code = args[args.length - 1] || '';
-        if (typeof code === 'string' && code.includes('debugger')) {
-          console.log('[3D Model Exporter] Ã”Â£Ã´ Blocked debugger statement');
-          return originalFunction(...args.slice(0, -1), '');
-        }
-        return originalFunction(...args);
-      };
-      
-      // 2. Disable console.clear() attempts
-      const originalClear = console.clear;
-      console.clear = function() {
-        console.log('[3D Model Exporter] Ã”Â£Ã´ Blocked console.clear()');
-        // Don't actually clear
-      };
-      
-      // 3. Disable DevTools detection
-      let devtoolsOpen = false;
-      const element = new Image();
-      Object.defineProperty(element, 'id', {
-        get: function() {
-          devtoolsOpen = true;
-          return 'devtools';
-        }
-      });
-      
-      // Override common devtools detection methods
-      window.__defineGetter__('devtools', () => false);
-      
-      // 4. Disable Object.freeze on important objects
-      const originalFreeze = Object.freeze;
-      Object.freeze = function(obj) {
-        // Don't freeze our stuff
-        if (obj === window || obj === window.fetch || obj === XMLHttpRequest.prototype) {
-          console.log('[3D Model Exporter] Ã”Â£Ã´ Prevented Object.freeze on critical object');
-          return obj;
-        }
-        return originalFreeze(obj);
-      };
-      
-      // 5. Disable Object.seal
-      const originalSeal = Object.seal;
-      Object.seal = function(obj) {
-        if (obj === window || obj === window.fetch || obj === XMLHttpRequest.prototype) {
-          console.log('[3D Model Exporter] Ã”Â£Ã´ Prevented Object.seal on critical object');
-          return obj;
-        }
-        return originalSeal(obj);
-      };
-      
-      // 6. Timing-based detection prevention REMOVED
-      // NOTE: Date.now() override breaks WebGL performance timing!
-      // WebGL uses performance.now() and requestAnimationFrame timing
-      // Overriding Date.now() causes WebGL initialization failures
-      // SOLUTION: Don't override time-related functions for WebGL compatibility
-      
-      // 7. Disable Function.toString checks
-      const originalToString = Function.prototype.toString;
-      Function.prototype.toString = function() {
-        if (this === window.fetch || this === XMLHttpRequest.prototype.open) {
-          // Return clean version without our modifications
-          return 'function fetch() { [native code] }';
-        }
-        return originalToString.call(this);
-      };
-      
-      // 8. Canvas fingerprinting prevention REMOVED
-      // NOTE: HTMLCanvasElement.prototype.getContext override breaks WebGL!
-      // Modifying getContext() interferes with WebGL context creation
-      // SOLUTION: Don't override getContext - let WebGL work naturally
-      
-      bypassActive = true;
-      console.log('[3D Model Exporter] Ã”Â£Ã´ Anti-debug bypass active (WebGL Safe Mode)');
-      
-    } catch (e) {
-      console.error('[3D Model Exporter] Failed to disable protections:', e);
-    }
   }
   
   // Monitor DOM for dynamically added canvases

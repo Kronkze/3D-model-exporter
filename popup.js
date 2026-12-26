@@ -1,6 +1,7 @@
-// Popup script for 3D Model Exporter extension v0.2.0
+// Popup script for 3D Model Exporter extension v1.1.0
 
-let sceneData = null;
+let sceneData = null;       // Result of the last live scan (may be null).
+let storedModels = [];      // Captured-model metadata persisted by the extension.
 
 // DOM elements
 const canvasCountEl = document.getElementById('canvas-count');
@@ -26,24 +27,47 @@ function sourceLabel(source) {
   return SOURCE_LABELS[source] || source || 'Unknown';
 }
 
+// Live-scan captures take priority; persisted metadata fills in the rest.
+// This is what lets already-captured models show up instantly, without a scan.
+function allModels() {
+  const live = (sceneData && sceneData.models) || [];
+  const seen = new Set(live.map((m) => m.id));
+  return live.concat(storedModels.filter((m) => !seen.has(m.id)));
+}
+
 // Initialize popup
 document.addEventListener('DOMContentLoaded', () => {
   scanBtn.addEventListener('click', scanPage);
   exportBtn.addEventListener('click', exportModel);
-  
+
+  loadStoredModels();
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area === 'local' && changes.capturedModels) {
+      storedModels = changes.capturedModels.newValue || [];
+      renderResults();
+    }
+  });
+
   // Auto-scan on popup open
   scanPage();
 });
+
+function loadStoredModels() {
+  chrome.storage.local.get(['capturedModels'], (result) => {
+    storedModels = result.capturedModels || [];
+    if (!sceneData) renderResults();
+  });
+}
 
 // Scan the current page for 3D content
 async function scanPage() {
   showMessage('Scanning page...', 'info');
   scanBtn.disabled = true;
   scanBtn.innerHTML = '🔍 Scanning<span class="loading"></span>';
-  
+
   try {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-    
+
     if (!tab?.id) {
       throw new Error('No active tab found');
     }
@@ -61,47 +85,46 @@ async function scanPage() {
 
     // Send scan request to content script
     const response = await chrome.tabs.sendMessage(tab.id, { action: 'scan' });
-    
-    if (response.error) {
+
+    if (response && response.error) {
       throw new Error(response.error);
     }
-    
+
     sceneData = response.data;
-    updateUI(sceneData);
-    
-    if (sceneData.scenes.length > 0 || sceneData.models.length > 0) {
-      const parts = [];
-      if (sceneData.models.length > 0) parts.push(`${sceneData.models.length} model`);
-      if (sceneData.scenes.length > 0) parts.push(`${sceneData.scenes.length} scene`);
-      showMessage(`✅ 3D content detected (${parts.join(', ')})`, 'success');
-      exportBtn.disabled = false;
-      targetSelect.disabled = false;
-      populateTargetSelect();
-    } else if (sceneData.warnings && sceneData.warnings.length > 0) {
-      showMessage(sceneData.warnings[0], 'error');
-    } else {
-      showMessage('No Three.js scenes or models detected on this page', 'info');
-    }
-    
+    renderResults();
   } catch (error) {
     console.error('Scan error:', error);
-    showMessage(`Error: ${error.message}`, 'error');
+    // A scan can fail on unusual pages; still surface anything already captured.
+    renderResults(error.message);
   } finally {
     scanBtn.disabled = false;
     scanBtn.innerHTML = '🔍 Scan Page';
   }
 }
 
-// Update UI with scan results
-function updateUI(data) {
-  updateStatusValue(canvasCountEl, data.canvasCount);
-  updateStatusValue(sceneCountEl, data.scenes.length);
-  updateStatusValue(meshCountEl, data.totalMeshes);
-  updateStatusValue(modelCountEl, data.models.length);
-  
-  // Show network models count if different
-  if (data.networkModels && data.networkModels > 0) {
-    modelCountEl.title = `${data.networkModels} model(s) captured from network`;
+// Render status counters and the target dropdown from all known models/scenes.
+function renderResults(scanError) {
+  const models = allModels();
+  const scenes = (sceneData && sceneData.scenes) || [];
+
+  updateStatusValue(canvasCountEl, (sceneData && sceneData.canvasCount) || 0);
+  updateStatusValue(sceneCountEl, scenes.length);
+  updateStatusValue(meshCountEl, (sceneData && sceneData.totalMeshes) || 0);
+  updateStatusValue(modelCountEl, models.length);
+
+  populateTargetSelect(models, scenes);
+
+  if (models.length > 0 || scenes.length > 0) {
+    const parts = [];
+    if (models.length > 0) parts.push(`${models.length} model`);
+    if (scenes.length > 0) parts.push(`${scenes.length} scene`);
+    showMessage(`✅ 3D content detected (${parts.join(', ')})`, 'success');
+  } else if (scanError) {
+    showMessage(`Error: ${scanError}`, 'error');
+  } else if (sceneData && sceneData.warnings && sceneData.warnings.length > 0) {
+    showMessage(sceneData.warnings[0], 'error');
+  } else {
+    showMessage('No Three.js scenes or models detected on this page', 'info');
   }
 }
 
@@ -111,68 +134,69 @@ function updateStatusValue(element, value) {
 }
 
 // Populate target selection dropdown
-function populateTargetSelect() {
+function populateTargetSelect(models, scenes) {
   targetSelect.innerHTML = '';
-  
-  // Add network-captured models FIRST (Tripo.ai style - direct download)
-  if (sceneData.models && sceneData.models.length > 0) {
+
+  // Captured models FIRST (Tripo.ai / Meshy.ai style - direct download)
+  if (models.length > 0) {
     const networkGroup = document.createElement('optgroup');
     networkGroup.label = '📥 Captured Models (Direct Download)';
-    
-    sceneData.models.forEach((model, index) => {
+
+    models.forEach((model) => {
       const option = document.createElement('option');
-      option.value = `model-${index}`;
+      option.value = `id:${model.id}`;
       const filename = model.filename
         || (model.url ? model.url.split('/').pop().split('?')[0] : '')
-        || `model-${index + 1}.${model.type || 'glb'}`;
+        || `model.${model.type || 'glb'}`;
       const sizeKB = model.size ? ` (${(model.size / 1024).toFixed(2)} KB)` : '';
       option.textContent = `${filename}${sizeKB} · ${sourceLabel(model.source)}`;
       option.title = model.url || filename;
       networkGroup.appendChild(option);
     });
-    
+
     targetSelect.appendChild(networkGroup);
   }
-  
-  // Add scenes SECOND (need export processing)
-  if (sceneData.scenes && sceneData.scenes.length > 0) {
+
+  // Scenes SECOND (need export processing)
+  if (scenes.length > 0) {
     const sceneGroup = document.createElement('optgroup');
     sceneGroup.label = '📦 Three.js Scenes (Export Required)';
-    
-    sceneData.scenes.forEach((scene, index) => {
+
+    scenes.forEach((scene, index) => {
       const option = document.createElement('option');
       option.value = `scene-${index}`;
       option.textContent = `Scene ${index + 1} (${scene.meshCount} meshes)`;
       sceneGroup.appendChild(option);
     });
-    
+
     targetSelect.appendChild(sceneGroup);
   }
-  
-  if (targetSelect.options.length === 0) {
+
+  const hasTargets = models.length > 0 || scenes.length > 0;
+  if (!hasTargets) {
     targetSelect.innerHTML = '<option value="">No exportable content</option>';
-    targetSelect.disabled = true;
-    exportBtn.disabled = true;
   }
+  targetSelect.disabled = !hasTargets;
+  exportBtn.disabled = !hasTargets;
 }
 
 // Export selected model
 async function exportModel() {
   const format = formatSelect.value;
   const target = targetSelect.value;
-  
+
   if (!target) {
     showMessage('Please select a target to export', 'error');
     return;
   }
-  
+
   showMessage('Exporting...', 'info');
   exportBtn.disabled = true;
   exportBtn.innerHTML = '📦 Exporting<span class="loading"></span>';
-  
+
   try {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-    
+
     if (!tab?.id) {
       throw new Error('No active tab found');
     }
@@ -193,46 +217,44 @@ async function exportModel() {
       format: format,
       target: target
     });
-    
-    if (response.error) {
+
+    if (response && response.error) {
       throw new Error(response.error);
     }
-    
-    if (response.downloadUrl) {
-      // Download the exported file
-      let filename;
-      
-      // If it's a direct model download, use original name
-      if (target.startsWith('model-')) {
-        const modelIndex = parseInt(target.split('-')[1]);
-        const model = sceneData.models[modelIndex];
-        if (model && model.filename) {
-          filename = model.filename;
-        } else if (model && model.url) {
-          filename = model.url.split('/').pop().split('?')[0];
-        } else {
-          filename = `model-${Date.now()}.${format}`;
-        }
-      } else {
-        filename = `meshgrab-export-${Date.now()}.${format}`;
-      }
-      
-      await chrome.downloads.download({
-        url: response.downloadUrl,
-        filename: filename,
-        saveAs: true
-      });
-      
-      // Different message for direct downloads vs exports
-      if (target.startsWith('model-')) {
-        showMessage(`✅ Downloaded ${filename} successfully!`, 'success');
-      } else {
-        showMessage(`✅ Exported successfully as ${format.toUpperCase()}!`, 'success');
-      }
-    } else {
+
+    if (!response || !response.downloadUrl) {
       throw new Error('No download URL received');
     }
-    
+
+    // Determine output filename
+    let filename;
+    const isModel = target.startsWith('id:');
+    if (isModel) {
+      const id = target.slice(3);
+      const model = allModels().find((m) => m.id === id);
+      filename = (model && model.filename) || `model-${Date.now()}.${format}`;
+    } else {
+      filename = `meshgrab-export-${Date.now()}.${format}`;
+    }
+
+    // Route the download through the background service worker so it can build
+    // a Blob (extension origin) and show the "Save As" dialog. Sending the raw
+    // data: URL through runtime messaging keeps the bytes intact.
+    const dl = await chrome.runtime.sendMessage({
+      type: 'DOWNLOAD_MODEL',
+      dataUrl: response.downloadUrl,
+      filename: filename
+    });
+
+    if (!dl || !dl.success) {
+      throw new Error((dl && dl.error) || 'Download failed');
+    }
+
+    if (isModel) {
+      showMessage(`✅ Downloaded ${filename} successfully!`, 'success');
+    } else {
+      showMessage(`✅ Exported successfully as ${format.toUpperCase()}!`, 'success');
+    }
   } catch (error) {
     console.error('Export error:', error);
     showMessage(`Export failed: ${error.message}`, 'error');
@@ -247,7 +269,7 @@ function showMessage(text, type = 'info') {
   messageEl.textContent = text;
   messageEl.className = `message ${type}`;
   messageEl.style.display = 'block';
-  
+
   if (type === 'success') {
     setTimeout(() => {
       messageEl.style.display = 'none';
