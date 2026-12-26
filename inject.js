@@ -3,7 +3,145 @@
 (function() {
   'use strict';
   
-  console.log('[3D Model Exporter v0.2.0] Inject script initializing...');
+  console.log('[3D Model Exporter v1.0.8] Inject script initializing...');
+  
+  // ========================================
+  // MESHY.AI WORKER HOOKING (Priority #1)
+  // ========================================
+  
+  const isMeshyAI = window.location.hostname.includes('meshy.ai');
+  const capturedGLBModels = [];
+  
+  if (isMeshyAI) {
+    console.log('[Meshy:WORKER] Meshy.ai detected - installing Worker hooks');
+    
+    const OriginalWorker = window.Worker;
+    
+    window.Worker = new Proxy(OriginalWorker, {
+      construct(target, args) {
+        const worker = new target(...args);
+        const workerURL = args[0];
+        
+        console.log('[Meshy:WORKER] 🔧 Worker created:', workerURL);
+        
+        // Track handlers
+        let userHandler = null;
+        
+        Object.defineProperty(worker, 'onmessage', {
+          get() {
+            return userHandler;
+          },
+          set(handler) {
+            console.log('[Meshy:WORKER] onmessage setter called');
+            userHandler = handler;
+            
+            const inspectorWrapper = function(event) {
+              try {
+                // OUR inspection code
+                if (event.data && event.data instanceof ArrayBuffer) {
+                  console.log('[Meshy:WORKER] ✅ ArrayBuffer detected:', event.data.byteLength, 'bytes');
+                  
+                  const view = new Uint8Array(event.data, 0, Math.min(4, event.data.byteLength));
+                  const signature = String.fromCharCode(...view);
+                  
+                  if (signature === 'glTF') {
+                    console.log('[Meshy:CAPTURE] ✅✅✅ GLB FILE CAPTURED from Worker!');
+                    const copy = event.data.slice(0);
+                    
+                    // Store GLB
+                    const model = {
+                      id: Date.now() + '_' + Math.random().toString(36).substr(2, 9),
+                      buffer: copy,
+                      size: copy.byteLength,
+                      source: 'worker-decrypt',
+                      timestamp: Date.now(),
+                      filename: `meshy_model_${Date.now()}.glb`
+                    };
+                    
+                    capturedGLBModels.push(model);
+                    console.log(`[Meshy:CAPTURE] ✅ Model #${capturedGLBModels.length} captured!`);
+                    
+                    // Notify content script
+                    window.postMessage({
+                      type: 'MODEL_CAPTURED',
+                      model: {
+                        id: model.id,
+                        size: model.size,
+                        source: model.source,
+                        timestamp: model.timestamp,
+                        filename: model.filename
+                      }
+                    }, '*');
+                  }
+                }
+              } catch (e) {
+                console.error('[Meshy:WORKER] Hook error:', e);
+              }
+              
+              // ALWAYS call the original handler
+              if (userHandler) {
+                try {
+                  return userHandler.call(worker, event);
+                } catch (e) {
+                  console.error('[Meshy:WORKER] User handler error:', e);
+                  throw e;
+                }
+              }
+            };
+            
+            // Set the wrapper
+            Object.getOwnPropertyDescriptor(Worker.prototype, 'onmessage').set.call(worker, inspectorWrapper);
+          },
+          configurable: true,
+          enumerable: true
+        });
+        
+        return worker;
+      }
+    });
+    
+    console.log('[Meshy:WORKER] ✅ Worker Proxy installed');
+  }
+  
+  // Listen for download requests
+  window.addEventListener('message', (event) => {
+    if (event.data && event.data.type === 'DOWNLOAD_MODEL' && isMeshyAI) {
+      const modelId = event.data.modelId;
+      const model = capturedGLBModels.find(m => m.id === modelId);
+      
+      if (model) {
+        console.log('[Meshy:CAPTURE] Download request for model:', modelId);
+        
+        // Send ArrayBuffer back
+        window.postMessage({
+          type: 'MODEL_DATA',
+          modelId: modelId,
+          buffer: model.buffer,
+          filename: model.filename
+        }, '*');
+        
+        console.log('[Meshy:CAPTURE] ✅ MODEL_DATA posted to window');
+      } else {
+        console.error('[Meshy:CAPTURE] ❌ Model not found:', modelId);
+      }
+    } else if (event.data && event.data.type === 'GET_MODELS' && isMeshyAI) {
+      // Send model list
+      window.postMessage({
+        type: 'MODELS_LIST',
+        models: capturedGLBModels.map(m => ({
+          id: m.id,
+          size: m.size,
+          source: m.source,
+          timestamp: m.timestamp,
+          filename: m.filename
+        }))
+      }, '*');
+    }
+  });
+  
+  // ========================================
+  // THREE.JS SCENE DETECTION (Original Code)
+  // ========================================
   
   // Storage for detected scenes and models
   const detectedData = {
