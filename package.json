@@ -1,4 +1,13 @@
 {
+  "name": "3d-model-exporter",
+  "version": "1.1.2",
+  "description": "Cross-browser WebExtension (Manifest V3) that detects and exports 3D models from Three.js and WebGL canvases",
+  "scripts": {
+    "build": "node scripts/build.js"
+  },
+  "dependencies": {
+    "webextension-polyfill": "^0.12.0"
+  },
   "devDependencies": {
     "canvas": "^3.2.5"
   }

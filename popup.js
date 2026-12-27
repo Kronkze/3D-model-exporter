@@ -1,4 +1,5 @@
 // Popup script for 3D Model Exporter extension v1.1.2
+// Cross-browser implementation powered by Mozilla's webextension-polyfill (`browser.*`).
 
 let sceneData = null;       // Result of the last live scan (may be null).
 let storedModels = [];      // Captured-model metadata persisted by the extension.
@@ -13,6 +14,8 @@ const exportBtn = document.getElementById('export-btn');
 const formatSelect = document.getElementById('format-select');
 const targetSelect = document.getElementById('target-select');
 const messageEl = document.getElementById('message');
+const permissionBannerEl = document.getElementById('permission-banner');
+const grantPermissionBtn = document.getElementById('grant-permission-btn');
 
 // Map a capture source to a friendly strategy label.
 const SOURCE_LABELS = {
@@ -25,6 +28,14 @@ const SOURCE_LABELS = {
 
 function sourceLabel(source) {
   return SOURCE_LABELS[source] || source || 'Unknown';
+}
+
+function sanitizeFilename(name) {
+  const cleaned = String(name || 'model.glb')
+    .replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
+    .replace(/^\.+/, '')
+    .trim();
+  return cleaned || `model-${Date.now()}.glb`;
 }
 
 // Live-scan captures take priority; persisted metadata fills in the rest.
@@ -40,8 +51,14 @@ document.addEventListener('DOMContentLoaded', () => {
   scanBtn.addEventListener('click', scanPage);
   exportBtn.addEventListener('click', exportModel);
 
+  if (grantPermissionBtn) {
+    grantPermissionBtn.addEventListener('click', requestHostPermission);
+  }
+
+  checkHostPermissions();
   loadStoredModels();
-  chrome.storage.onChanged.addListener((changes, area) => {
+
+  browser.storage.onChanged.addListener((changes, area) => {
     if (area === 'local' && changes.capturedModels) {
       storedModels = changes.capturedModels.newValue || [];
       renderResults();
@@ -52,11 +69,71 @@ document.addEventListener('DOMContentLoaded', () => {
   scanPage();
 });
 
-function loadStoredModels() {
-  chrome.storage.local.get(['capturedModels'], (result) => {
+// In Firefox MV3, host_permissions (<all_urls>) may require an explicit user grant
+// before document_start content scripts run automatically on every site.
+async function checkHostPermissions() {
+  if (!permissionBannerEl || !browser.permissions || typeof browser.permissions.contains !== 'function') {
+    return;
+  }
+  try {
+    const granted = await browser.permissions.contains({ origins: ['<all_urls>'] });
+    permissionBannerEl.classList.toggle('hidden', granted);
+  } catch (e) {
+    permissionBannerEl.classList.add('hidden');
+  }
+}
+
+async function requestHostPermission() {
+  if (!browser.permissions || typeof browser.permissions.request !== 'function') return;
+  try {
+    const granted = await browser.permissions.request({ origins: ['<all_urls>'] });
+    if (permissionBannerEl) {
+      permissionBannerEl.classList.toggle('hidden', granted);
+    }
+    if (granted) {
+      showMessage('✅ Site access granted! Reload the tab to capture models on load.', 'success');
+    }
+  } catch (error) {
+    console.error('Permission request failed:', error);
+    showMessage(`Permission error: ${error.message}`, 'error');
+  }
+}
+
+async function loadStoredModels() {
+  try {
+    const result = await browser.storage.local.get(['capturedModels']);
     storedModels = result.capturedModels || [];
     if (!sceneData) renderResults();
-  });
+  } catch (error) {
+    console.error('Failed to load stored models:', error);
+  }
+}
+
+// Ensure both the MAIN-world hook script and ISOLATED-world polyfilled content script
+// are loaded on the active tab (handles pre-existing tabs and extension reloads).
+async function ensureTabScripts(tabId) {
+  if (!browser.scripting || typeof browser.scripting.executeScript !== 'function') return;
+
+  try {
+    await browser.scripting.executeScript({
+      target: { tabId, allFrames: true },
+      files: ['inject.js'],
+      world: 'MAIN'
+    });
+  } catch (e) {
+    // Older browsers without world:'MAIN' in executeScript fall back to content.js injection.
+    console.log('[3D Exporter] MAIN-world injection note:', e.message);
+  }
+
+  try {
+    await browser.scripting.executeScript({
+      target: { tabId },
+      files: ['lib/browser-polyfill.min.js', 'content.js']
+    });
+  } catch (e) {
+    // Content script might already be injected, that's okay
+    console.log('[3D Exporter] Content script injection note:', e.message);
+  }
 }
 
 // Scan the current page for 3D content
@@ -66,31 +143,22 @@ async function scanPage() {
   scanBtn.innerHTML = '🔍 Scanning<span class="loading"></span>';
 
   try {
-    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
 
     if (!tab?.id) {
       throw new Error('No active tab found');
     }
 
-    // Ensure content script is injected
-    try {
-      await chrome.scripting.executeScript({
-        target: { tabId: tab.id },
-        files: ['content.js']
-      });
-    } catch (e) {
-      // Content script might already be injected, that's okay
-      console.log('[MeshGrab] Content script injection note:', e.message);
-    }
+    await ensureTabScripts(tab.id);
 
     // Send scan request to content script
-    const response = await chrome.tabs.sendMessage(tab.id, { action: 'scan' });
+    const response = await browser.tabs.sendMessage(tab.id, { action: 'scan' });
 
     if (response && response.error) {
       throw new Error(response.error);
     }
 
-    sceneData = response.data;
+    sceneData = response ? response.data : null;
     renderResults();
   } catch (error) {
     console.error('Scan error:', error);
@@ -180,6 +248,43 @@ function populateTargetSelect(models, scenes) {
   exportBtn.disabled = !hasTargets;
 }
 
+// Download exported blob: URL in a way that works across Chrome, Firefox, Edge, Opera, and Safari.
+async function triggerCrossBrowserDownload(tabId, downloadUrl, filename) {
+  // Fast path (Chrome / Edge / Brave / Opera): downloads.download accepts page-origin blob: URLs.
+  if (browser.downloads && typeof browser.downloads.download === 'function') {
+    try {
+      await browser.downloads.download({
+        url: downloadUrl,
+        filename,
+        saveAs: true
+      });
+      return { success: true };
+    } catch (error) {
+      const msg = error && error.message ? error.message : String(error);
+      if (/cancel/i.test(msg)) {
+        return { canceled: true };
+      }
+      // Firefox rejects page-origin blob: URLs ("Access denied for URL blob:...");
+      // fall through to the extension-owned blob / anchor download path.
+      console.log('[3D Exporter] Direct blob download rejected, using cross-browser fallback:', msg);
+    }
+  }
+
+  const fallback = await browser.tabs.sendMessage(tabId, {
+    action: 'download-fallback',
+    downloadUrl,
+    filename
+  });
+
+  if (fallback && fallback.canceled) {
+    return { canceled: true };
+  }
+  if (fallback && fallback.error) {
+    throw new Error(fallback.error);
+  }
+  return { success: true };
+}
+
 // Export selected model
 async function exportModel() {
   const format = formatSelect.value;
@@ -195,24 +300,15 @@ async function exportModel() {
   exportBtn.innerHTML = '📦 Exporting<span class="loading"></span>';
 
   try {
-    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
 
     if (!tab?.id) {
       throw new Error('No active tab found');
     }
 
-    // Ensure content script is injected
-    try {
-      await chrome.scripting.executeScript({
-        target: { tabId: tab.id },
-        files: ['content.js']
-      });
-    } catch (e) {
-      // Content script might already be injected, that's okay
-      console.log('[MeshGrab] Content script injection note:', e.message);
-    }
+    await ensureTabScripts(tab.id);
 
-    const response = await chrome.tabs.sendMessage(tab.id, {
+    const response = await browser.tabs.sendMessage(tab.id, {
       action: 'export',
       format: format,
       target: target
@@ -232,20 +328,16 @@ async function exportModel() {
     if (isModel) {
       const id = target.slice(3);
       const model = allModels().find((m) => m.id === id);
-      filename = (model && model.filename) || `model-${Date.now()}.${format}`;
+      filename = sanitizeFilename((model && model.filename) || `model-${Date.now()}.${format}`);
     } else {
-      filename = `meshgrab-export-${Date.now()}.${format}`;
+      filename = sanitizeFilename(`meshgrab-export-${Date.now()}.${format}`);
     }
 
-    // Download the blob: URL returned by the page. saveAs: true makes Chrome
-    // prompt for the save location.
-    await chrome.downloads.download({
-      url: response.downloadUrl,
-      filename: filename,
-      saveAs: true
-    });
+    const downloadResult = await triggerCrossBrowserDownload(tab.id, response.downloadUrl, filename);
 
-    if (isModel) {
+    if (downloadResult.canceled) {
+      showMessage('Export canceled', 'info');
+    } else if (isModel) {
       showMessage(`✅ Downloaded ${filename} successfully!`, 'success');
     } else {
       showMessage(`✅ Exported successfully as ${format.toUpperCase()}!`, 'success');

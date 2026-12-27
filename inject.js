@@ -2,23 +2,103 @@
 
 (function() {
   'use strict';
-  
+
+  // Guard against double-injection (manifest world:'MAIN' + fallback injection).
+  if (window.__meshgrabInjectInitialized) {
+    return;
+  }
+  window.__meshgrabInjectInitialized = true;
+
+  const CHANNEL = '3d-model-exporter';
+  const FRAME_ID = Math.random().toString(36).slice(2, 7);
+  const pendingExports = new Map(); // blobUrl -> Blob (retained briefly for cross-browser download fallback)
+  const pendingExporterLoads = new Map(); // requestId -> { resolve, reject, timer }
+  const devtoolsScenes = []; // Persisted across scans (captured via __THREE_DEVTOOLS__ / renderer.render)
+  const devtoolsRenderers = [];
+  let threeJSRetries = 0;
+
+  function isCurrentWindowSource(source) {
+    if (!source) return true;
+    if (source === window) return true;
+    try {
+      if (window.wrappedJSObject && (source === window.wrappedJSObject || source.wrappedJSObject === window.wrappedJSObject)) {
+        return true;
+      }
+    } catch (e) { /* cross-origin frame */ }
+    return false;
+  }
+
+  function isThreeScene(obj) {
+    if (!obj || typeof obj !== 'object') return false;
+    try {
+      if (obj.isScene === true && typeof obj.traverse === 'function') return true;
+      if (typeof THREE !== 'undefined' && THREE.Scene && obj instanceof THREE.Scene) return true;
+    } catch (e) { /* ignore exotic getters */ }
+    return false;
+  }
+
+  function isThreeMesh(obj) {
+    if (!obj || typeof obj !== 'object') return false;
+    try {
+      if (obj.isMesh === true) return true;
+      if (typeof THREE !== 'undefined' && THREE.Mesh && obj instanceof THREE.Mesh) return true;
+    } catch (e) { /* ignore */ }
+    return false;
+  }
+
+  function recordDevtoolsScene(scene) {
+    if (isThreeScene(scene) && !devtoolsScenes.includes(scene)) {
+      devtoolsScenes.push(scene);
+    }
+  }
+
+  function hookRendererInstance(renderer) {
+    if (!renderer || typeof renderer !== 'object' || renderer.__meshgrabHooked) return;
+    renderer.__meshgrabHooked = true;
+    if (!devtoolsRenderers.includes(renderer)) {
+      devtoolsRenderers.push(renderer);
+    }
+    if (typeof renderer.render === 'function') {
+      const originalRender = renderer.render;
+      renderer.render = function(scene, camera, ...rest) {
+        try {
+          if (scene) recordDevtoolsScene(scene);
+        } catch (e) { /* ignore */ }
+        return originalRender.call(this, scene, camera, ...rest);
+      };
+    }
+  }
+
   console.log('[3D Model Exporter v1.1.2] Inject script initializing...');
 
   // ========================================
-  // REQUEST BRIDGE (custom events)
+  // REQUEST BRIDGE (window.postMessage - cross-browser safe across Chrome & Firefox)
   // ========================================
   // Registered FIRST, before any hook setup below. That way the content script
-  // always gets an answer, even if one of the hooks fails to install. This is
-  // the same CustomEvent handshake the reference (V4) build uses.
-  window.addEventListener('meshgrab-request', (event) => {
-    const data = event.detail;
-    if (!data) return;
+  // always gets an answer, even if one of the hooks fails to install.
+  window.addEventListener('message', (event) => {
+    if (!isCurrentWindowSource(event.source)) return;
+    const data = event.data;
+    if (!data || typeof data !== 'object') return;
+    if (data.__meshgrabChannel !== CHANNEL || data.direction !== 'to-page') return;
+
+    if (data.action === 'exporters-loaded') {
+      const pending = pendingExporterLoads.get(data.requestId);
+      if (!pending) return;
+      pendingExporterLoads.delete(data.requestId);
+      clearTimeout(pending.timer);
+      if (data.error) {
+        pending.reject(new Error(data.error));
+      } else {
+        console.log('[3D Model Exporter] Exporters loaded');
+        pending.resolve();
+      }
+      return;
+    }
 
     if (data.action === 'ping') {
-      // Liveness probe from the content script - proves the MAIN-world bridge
-      // is alive (used to decide whether inject.js needs to be re-injected).
-      sendResponse(data.requestId, 'pingResponse', {});
+      // Liveness probe from the content script - proves the MAIN-world bridge is alive.
+      sendResponse(data.requestId, 'pingResponse', { ok: true });
     } else if (data.action === 'scan') {
       scanPage().then(
         (result) => sendResponse(data.requestId, 'scanResponse', { data: result }),
@@ -29,14 +109,55 @@
         (downloadUrl) => sendResponse(data.requestId, 'exportResponse', { downloadUrl }),
         (error) => sendResponse(data.requestId, 'exportResponse', { error: error.message })
       );
+    } else if (data.action === 'get-export-blob') {
+      const blob = pendingExports.get(data.downloadUrl);
+      if (blob instanceof Blob) {
+        sendResponse(data.requestId, 'exportBlobResponse', { blob });
+      } else {
+        sendResponse(data.requestId, 'exportBlobResponse', { error: 'Exported model blob is no longer cached' });
+      }
+    } else if (data.action === 'page-download') {
+      try {
+        const a = document.createElement('a');
+        a.href = data.downloadUrl;
+        a.download = data.filename || 'model.glb';
+        a.style.display = 'none';
+        (document.body || document.documentElement).appendChild(a);
+        a.click();
+        a.remove();
+        sendResponse(data.requestId, 'pageDownloadResponse', { ok: true });
+      } catch (error) {
+        sendResponse(data.requestId, 'pageDownloadResponse', { error: error.message });
+      }
     }
   });
 
   // Send a response back to the content script.
   function sendResponse(requestId, action, payload) {
-    window.dispatchEvent(new CustomEvent('meshgrab-response', {
-      detail: { requestId, action, ...payload }
-    }));
+    window.postMessage({
+      __meshgrabChannel: CHANNEL,
+      direction: 'to-content',
+      requestId,
+      action,
+      ...payload
+    }, '*');
+  }
+
+  // Register an exported Blob with a native page-origin blob: URL and retain the
+  // Blob briefly so browsers that disallow cross-origin blob downloads (Firefox)
+  // can retrieve the Blob cleanly via structured clone.
+  function registerExportBlob(blob) {
+    const downloadUrl = nativeCreateObjectURL(blob);
+    pendingExports.set(downloadUrl, blob);
+    setTimeout(() => {
+      pendingExports.delete(downloadUrl);
+      try {
+        URL.revokeObjectURL(downloadUrl);
+      } catch (e) {
+        /* ignore */
+      }
+    }, 10 * 60 * 1000);
+    return downloadUrl;
   }
 
   // ========================================
@@ -79,7 +200,7 @@
     }
 
     const model = {
-      id: 'cap-' + (++captureSeq),
+      id: `cap-${FRAME_ID}-${++captureSeq}`,
       buffer,
       blob,
       size: size != null ? size : (buffer ? buffer.byteLength : (blob ? blob.size : 0)),
@@ -294,57 +415,96 @@
     return warnings;
   }
   
+  // Expose frame-local captured state so the top window can aggregate scenes and
+  // captured models from accessible same-origin iframes (e.g. threejs.org/examples).
+  window.__meshgrabFrameState = {
+    getScenes: () => devtoolsScenes.slice(),
+    getRenderers: () => devtoolsRenderers.slice(),
+    getModels: () => loadedModels.slice()
+  };
+
+  function collectChildFrameStates() {
+    const states = [];
+    document.querySelectorAll('iframe').forEach((iframe) => {
+      try {
+        const win = iframe.contentWindow;
+        if (win && win.__meshgrabFrameState) {
+          states.push(win.__meshgrabFrameState);
+        }
+      } catch (e) { /* cross-origin iframe */ }
+    });
+    return states;
+  }
+
+  function getAllCapturedModels() {
+    const all = loadedModels.slice();
+    const seen = new Set(all.map((m) => m.id));
+    for (const st of collectChildFrameStates()) {
+      try {
+        for (const m of st.getModels()) {
+          if (!seen.has(m.id)) {
+            seen.add(m.id);
+            all.push(m);
+          }
+        }
+      } catch (e) { /* ignore */ }
+    }
+    return all;
+  }
+
   // Scan page for Three.js content - ENHANCED VERSION
   async function scanPage() {
-    console.log('[3D Model Exporter] Â­ÅŸÃ¶Ä± Deep scanning page...');
-    
+    console.log('[3D Model Exporter] Deep scanning page...');
+
     detectedData.scenes = [];
-    detectedData.renderers = [];
+    detectedData.renderers = devtoolsRenderers.slice();
     detectedData.canvases = [];
     detectedData.nestedCanvases = [];
     detectedData.shadowRoots = [];
-    
+
+    const foundScenes = new Set();
+    const addScene = (scene) => {
+      if (isThreeScene(scene) && !foundScenes.has(scene)) {
+        foundScenes.add(scene);
+        detectedData.scenes.push(scene);
+      }
+    };
+
     // Find ALL canvas elements including nested ones
     const canvases = findAllCanvases();
     detectedData.canvases = canvases;
-    
+
     console.log(`[3D Model Exporter] Found ${canvases.length} canvas elements (including nested)`);
-    
-    // Ã”Â£Â¿ NEW: Check for React Three Fiber by scanning canvas elements
-    console.log('[3D Model Exporter] Â­ÅŸÃ¶Ä± Checking for React Three Fiber...');
+
+    // 1. Always preserve scenes captured via __THREE_DEVTOOLS__ / renderer.render (this frame + same-origin iframes)
+    devtoolsScenes.forEach(addScene);
+    for (const st of collectChildFrameStates()) {
+      try {
+        st.getScenes().forEach(addScene);
+        st.getRenderers().forEach((r) => {
+          if (!detectedData.renderers.includes(r)) detectedData.renderers.push(r);
+        });
+      } catch (e) { /* ignore */ }
+    }
+
+    // 2. React Three Fiber & React Fiber BFS search (works even when window.THREE is NOT exposed)
     const r3fScenes = findReactThreeFiberScenes(canvases);
-    if (r3fScenes.length > 0) {
-      console.log(`[3D Model Exporter] Ã”Â£Ã´ Found ${r3fScenes.length} React Three Fiber scenes!`);
-      detectedData.scenes.push(...r3fScenes);
+    r3fScenes.forEach(addScene);
+
+    if (detectedData.scenes.length === 0) {
+      const meshyScene = findSceneViaMeshySecMethod(canvases);
+      if (meshyScene) addScene(meshyScene);
     }
-    
-    // Check if Three.js is available in any scope
-    const threeInstances = findAllThreeJSInstances();
-    
-    if (threeInstances.length === 0 && r3fScenes.length === 0) {
-      console.log('[3D Model Exporter] Three.js not detected in any scope');
-      
-      // Still return captured models from network
-      return {
-        canvasCount: canvases.length,
-        scenes: [],
-        models: loadedModels.map(metaOf),
-        totalMeshes: 0,
-        networkModels: loadedModels.length,
-        sceneGraphAvailable: false,
-        warnings: buildScanWarnings(false)
-      };
+
+    // 3. Global, iframe, canvas, component-tree, and memory scene search
+    if (detectedData.scenes.length === 0) {
+      const scenes = findThreeJSScenes(canvases);
+      scenes.forEach(addScene);
     }
-    
-    console.log(`[3D Model Exporter] Ã”Â£Ã´ Three.js detected in ${threeInstances.length} scope(s)!`);
-    
-    // Try to find scenes in ALL locations (if not already found by R3F)
-    if (r3fScenes.length === 0) {
-      const scenes = findThreeJSScenes();
-      detectedData.scenes.push(...scenes);
-    }
-    
-    // Analyze each scene
+
+    const allModels = getAllCapturedModels();
+
+    // Analyze each scene (never crashes if window.THREE is undefined)
     const sceneData = detectedData.scenes.map(scene => {
       const meshCount = countMeshes(scene);
       return {
@@ -354,19 +514,19 @@
         bounds: getSceneBounds(scene)
       };
     });
-    
+
     const totalMeshes = sceneData.reduce((sum, s) => sum + s.meshCount, 0);
-    
-    console.log(`[3D Model Exporter] Ã”Â£Ã´ Found ${detectedData.scenes.length} scenes with ${totalMeshes} total meshes`);
-    console.log(`[3D Model Exporter] Ã”Â£Ã´ Captured ${loadedModels.length} models from network`);
-    
+
+    console.log(`[3D Model Exporter] Found ${detectedData.scenes.length} scenes with ${totalMeshes} total meshes`);
+    console.log(`[3D Model Exporter] Captured ${allModels.length} models from network/workers`);
+
     const hasSceneGraph = detectedData.scenes.length > 0;
     return {
       canvasCount: canvases.length,
       scenes: sceneData,
-      models: loadedModels.map(metaOf),
+      models: allModels.map(metaOf),
       totalMeshes,
-      networkModels: loadedModels.length,
+      networkModels: allModels.length,
       sceneGraphAvailable: hasSceneGraph,
       warnings: buildScanWarnings(hasSceneGraph)
     };
@@ -442,58 +602,51 @@
     return canvases;
   }
   
-  // Ã”Â£Â¿ NEW: MeshySec's method - Find scene via React Fiber graph search
-  function findSceneViaMeshySecMethod() {
-    console.log('[3D Model Exporter] Â­ÅŸÃ¶Ä± Starting MeshySec React Fiber graph search...');
-    
+  // MeshySec's method - Find scene via React Fiber BFS graph search across ALL canvases
+  function findSceneViaMeshySecMethod(canvasesList) {
+    console.log('[3D Model Exporter] Starting React Fiber BFS graph search...');
+
     const roots = [];
-    const canvas = document.querySelector('canvas');
-    
-    if (!canvas) {
-      console.log('[3D Model Exporter] Ã”ÃœÃ¡Â´Â©Ã… No canvas found');
+    const targetCanvases = Array.isArray(canvasesList) && canvasesList.length > 0
+      ? canvasesList
+      : Array.from(document.querySelectorAll('canvas'));
+
+    if (targetCanvases.length === 0) {
       return null;
     }
-    
-    // Get React Fiber from canvas
-    for (const k of Object.keys(canvas)) {
-      if (k.startsWith('__react')) {
-        try { 
-          roots.push(canvas[k]); 
-          console.log(`[3D Model Exporter] Ã”Â£Ã´ Found React key on canvas: ${k}`);
-        } catch { /* ignore */ }
-      }
-    }
-    
-    // Get React Fiber from parent elements
-    let node = canvas.parentElement;
-    for (let i = 0; i < 12 && node; i++, node = node.parentElement) {
-      for (const k of Object.keys(node)) {
-        if (k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$')) {
-          try { 
-            roots.push(node[k]); 
-            console.log(`[3D Model Exporter] Ã”Â£Ã´ Found React Fiber on parent ${i}: ${k}`);
+
+    for (const canvas of targetCanvases) {
+      // Direct R3F / Zustand store attached to canvas (e.g. canvas.__r3f)
+      if (canvas.__r3f) roots.push(canvas.__r3f);
+
+      // Get React Fiber / Props from canvas
+      for (const k of Object.keys(canvas)) {
+        if (k.startsWith('__react')) {
+          try {
+            roots.push(canvas[k]);
           } catch { /* ignore */ }
         }
       }
+
+      // Get React Fiber from parent elements
+      let node = canvas.parentElement;
+      for (let i = 0; i < 12 && node; i++, node = node.parentElement) {
+        if (node.__r3f) roots.push(node.__r3f);
+        for (const k of Object.keys(node)) {
+          if (k.startsWith('__reactFiber$') || k.startsWith('__reactInternalInstance$') || k.startsWith('__reactContainer$')) {
+            try {
+              roots.push(node[k]);
+            } catch { /* ignore */ }
+          }
+        }
+      }
     }
-    
-    console.log(`[3D Model Exporter] Â­ÅŸÃ¶Ä± Searching ${roots.length} React Fiber roots...`);
-    
+
     if (roots.length === 0) {
-      console.log('[3D Model Exporter] Ã”ÃœÃ¡Â´Â©Ã… No React Fiber roots found');
       return null;
     }
-    
-    // BFS search through React Fiber tree
-    const scene = searchReactFiberForScene(roots);
-    
-    if (scene) {
-      console.log('[3D Model Exporter] Ã”Â£Ã Ã”Â£Ã Ã”Â£Ã  Scene found via React Fiber search!');
-      return scene;
-    }
-    
-    console.log('[3D Model Exporter] Ã”ÃœÃ¡Â´Â©Ã… No scene found in React Fiber tree');
-    return null;
+
+    return searchReactFiberForScene(roots);
   }
   
   // Search React Fiber tree for Three.js Scene (BFS)
@@ -555,8 +708,20 @@
         if (v instanceof Node || v === window || v === document) continue;
       } catch { /* ignore */ }
       
-      if (ty !== 'object') continue;
-      
+      // Inspect Zustand / R3F root store functions (store.getState().scene)
+      if (ty === 'function') {
+        try {
+          if (typeof v.getState === 'function') {
+            const st = v.getState();
+            if (st && typeof st === 'object') {
+              if (isThreeScene(st.scene)) return st.scene;
+              queue.push([st, depth + 1]);
+            }
+          }
+        } catch { /* ignore */ }
+        continue;
+      }
+
       let keys;
       try { keys = Object.keys(v); } catch { continue; }
       
@@ -734,8 +899,8 @@
       }
     });
     
-    // Check for bundled Three.js in modules
-    if (typeof window.__THREE__ !== 'undefined') {
+    // Check for bundled Three.js namespace object (note: modern Three.js sets window.__THREE__ to a version string)
+    if (typeof window.__THREE__ === 'object' && window.__THREE__ !== null && window.__THREE__.Scene) {
       instances.push({ scope: 'window.__THREE__', THREE: window.__THREE__ });
     }
     
@@ -748,223 +913,146 @@
     return instances;
   }
   
-  // Find Three.js scenes in the page - ENHANCED WITH MESHYSEC METHOD
-  function findThreeJSScenes() {
+  // Find Three.js scenes in the page (works both with global THREE and bundled/ESM Three.js)
+  function findThreeJSScenes(canvasesList) {
     const scenes = [];
     const foundScenes = new Set(); // Track unique scenes
-    
-    // Ã”Â£Â¿ METHOD 1: MeshySec's React Fiber Graph Search (PRIORITY!)
-    console.log('[3D Model Exporter] Â­ÅŸÃ¶Ä± Method 1: MeshySec React Fiber search...');
-    const meshyScene = findSceneViaMeshySecMethod();
-    if (meshyScene && !foundScenes.has(meshyScene)) {
-      scenes.push(meshyScene);
-      foundScenes.add(meshyScene);
-      console.log('[3D Model Exporter] Ã”Â£Ã Ã”Â£Ã Ã”Â£Ã  FOUND scene via MeshySec method!');
-    }
-    
-    if (scenes.length > 0) {
-      console.log(`[3D Model Exporter] Ã”Â£Ã´ Total scenes found: ${scenes.length}`);
-      return scenes; // Return early if found
-    }
-    
-    // Get all Three.js instances
-    const threeInstances = findAllThreeJSInstances();
-    
-    if (threeInstances.length === 0) {
-      console.log('[3D Model Exporter] No Three.js instance found');
-      return scenes;
-    }
-    
-    const THREE = threeInstances[0].THREE; // Use first instance
-    
-    // Method 2: Check common global variables (EXPANDED LIST)
+    const addFound = (obj) => {
+      if (isThreeScene(obj) && !foundScenes.has(obj)) {
+        scenes.push(obj);
+        foundScenes.add(obj);
+      }
+    };
+
+    // Collect this window + accessible same-origin iframe windows
+    const scopes = [window];
+    document.querySelectorAll('iframe').forEach((iframe) => {
+      try {
+        if (iframe.contentWindow) scopes.push(iframe.contentWindow);
+      } catch (e) { /* cross-origin */ }
+    });
+
+    // Check common global variables across all accessible scopes (duck-typed via isScene too)
     const commonNames = [
       'scene', 'mainScene', 'threeScene', 'Scene', 'app', 'viewer',
       'sceneManager', 'canvas3d', 'model', 'modelViewer', 'renderer',
       'webgl', 'gl', 'three', 'engine', 'world', 'stage', 'composer',
       '__scene', '_scene', 'activeScene', 'currentScene'
     ];
-    
-    for (const name of commonNames) {
-      try {
-        if (window[name]) {
-          // Direct scene
-          if (window[name] instanceof THREE.Scene && !foundScenes.has(window[name])) {
-            scenes.push(window[name]);
-            foundScenes.add(window[name]);
-            console.log(`[3D Model Exporter] Ã”Â£Ã´ Found scene in window.${name}`);
-          }
-          
-          // Scene in object property
-          if (window[name].scene instanceof THREE.Scene && !foundScenes.has(window[name].scene)) {
-            scenes.push(window[name].scene);
-            foundScenes.add(window[name].scene);
-            console.log(`[3D Model Exporter] Ã”Â£Ã´ Found scene in window.${name}.scene`);
-          }
-          
-          // Scene in nested property
-          if (window[name].renderer?.scene instanceof THREE.Scene && !foundScenes.has(window[name].renderer.scene)) {
-            scenes.push(window[name].renderer.scene);
-            foundScenes.add(window[name].renderer.scene);
-            console.log(`[3D Model Exporter] Ã”Â£Ã´ Found scene in window.${name}.renderer.scene`);
-          }
-        }
-      } catch (e) {
-        // Ignore
+
+    for (const scope of scopes) {
+      for (const name of commonNames) {
+        try {
+          const val = scope[name];
+          if (!val || typeof val !== 'object') continue;
+          addFound(val);
+          addFound(val.scene);
+          addFound(val._scene);
+          if (val.renderer) addFound(val.renderer.scene || val.renderer._scene);
+        } catch (e) { /* ignore */ }
       }
     }
-    
-    // Method 2: Deep search through ALL window properties
-    console.log('[3D Model Exporter] Â­ÅŸÃ¶Ã„ Deep scanning window properties...');
-    for (const key in window) {
-      try {
-        const obj = window[key];
-        if (!obj || typeof obj !== 'object') continue;
-        
-        // Check if it's a Scene
-        if (obj instanceof THREE.Scene && !foundScenes.has(obj)) {
-          scenes.push(obj);
-          foundScenes.add(obj);
-          console.log(`[3D Model Exporter] Ã”Â£Ã´ Found scene in window.${key}`);
-        }
-        
-        // Check nested properties
-        for (const prop in obj) {
-          try {
-            if (obj[prop] instanceof THREE.Scene && !foundScenes.has(obj[prop])) {
-              scenes.push(obj[prop]);
-              foundScenes.add(obj[prop]);
-              console.log(`[3D Model Exporter] Ã”Â£Ã´ Found scene in window.${key}.${prop}`);
-            }
-          } catch (e) {
-            // Ignore
+
+    if (scenes.length > 0) {
+      return scenes;
+    }
+
+    // Deep scan enumerable properties on accessible window scopes using duck-typing (isScene)
+    for (const scope of scopes) {
+      for (const key in scope) {
+        try {
+          const obj = scope[key];
+          if (!obj || typeof obj !== 'object') continue;
+          if (obj === window || obj === document || obj === scope) continue;
+
+          addFound(obj);
+
+          for (const prop in obj) {
+            try {
+              addFound(obj[prop]);
+            } catch (e) { /* ignore */ }
           }
-        }
-      } catch (e) {
-        // Ignore access errors
+        } catch (e) { /* ignore access errors */ }
       }
     }
-    
-    // Method 3: Extract from ALL Canvas elements (including nested)
-    const canvases = findAllCanvases();
-    console.log(`[3D Model Exporter] Â­ÅŸÃ¶Ã„ Checking ${canvases.length} canvas elements for Three.js contexts...`);
-    
+
+    // Check canvas-attached properties & parent elements (works without global THREE)
+    const canvases = Array.isArray(canvasesList) ? canvasesList : findAllCanvases();
+    const canvasProperties = ['__three_scene', '_scene', 'scene', '__scene', '__threeScene'];
+    canvases.forEach((canvas) => {
+      try {
+        for (const prop of canvasProperties) {
+          addFound(canvas[prop]);
+        }
+        let parent = canvas.parentElement;
+        let depth = 0;
+        while (parent && depth < 5) {
+          for (const prop of canvasProperties) {
+            addFound(parent[prop]);
+          }
+          parent = parent.parentElement;
+          depth++;
+        }
+      } catch (e) { /* ignore */ }
+    });
+
+    // Check renderers, component trees, and shallow memory scan (all use isThreeScene, no global THREE required)
+    const THREE = threeInstances.length > 0 ? threeInstances[0].THREE : null;
+    console.log(`[3D Model Exporter] Checking ${canvases.length} canvas elements for Three.js contexts...`);
+
     canvases.forEach((canvas, index) => {
       try {
-        // Ã”ÃœÃ¡Â´Â©Ã… CRITICAL: DO NOT call getContext() - it breaks WebGL initialization!
-        // Instead, check if the canvas already has a context assigned
-        // See: https://github.com/3Dparallax/insight/issues/122
-        
-        // Check if canvas already has a WebGL context (without creating one)
+        // CRITICAL: DO NOT call getContext() - it breaks WebGL initialization!
         const hasContext = canvas.width > 0 && canvas.height > 0;
-        
+
         if (hasContext) {
-          console.log(`[3D Model Exporter] Canvas ${index} detected (passive check)`);
-          
-          // Try MULTIPLE methods to find renderer (without touching WebGL context)
           const renderer = findRendererFromCanvas(canvas);
-          
+
           if (renderer) {
-            console.log(`[3D Model Exporter] Ã”Â£Ã´ Found THREE.WebGLRenderer on canvas ${index}`);
-            
-            // Extract scene from renderer - try ALL possible properties
             const sceneProperties = ['_scene', 'scene', '__scene', 'currentScene', 'activeScene'];
-            
             for (const prop of sceneProperties) {
-              if (renderer[prop] instanceof THREE.Scene && !foundScenes.has(renderer[prop])) {
-                scenes.push(renderer[prop]);
-                foundScenes.add(renderer[prop]);
-                console.log(`[3D Model Exporter] Ã”Â£Ã´ Extracted scene from renderer.${prop}`);
-              }
+              addFound(renderer[prop]);
             }
-            
-            // Store renderer for later use
             if (!detectedData.renderers.includes(renderer)) {
               detectedData.renderers.push(renderer);
             }
-          }
-          
-          // Check canvas attached properties
-          const canvasProperties = ['__three_scene', '_scene', 'scene', '__scene', '__threeScene'];
-          
-          for (const prop of canvasProperties) {
-            if (canvas[prop] instanceof THREE.Scene && !foundScenes.has(canvas[prop])) {
-              scenes.push(canvas[prop]);
-              foundScenes.add(canvas[prop]);
-              console.log(`[3D Model Exporter] Ã”Â£Ã´ Found scene attached to canvas.${prop}`);
-            }
-          }
-          
-          // Check parent elements
-          let parent = canvas.parentElement;
-          let depth = 0;
-          while (parent && depth < 5) {
-            for (const prop of canvasProperties) {
-              if (parent[prop] instanceof THREE.Scene && !foundScenes.has(parent[prop])) {
-                scenes.push(parent[prop]);
-                foundScenes.add(parent[prop]);
-                console.log(`[3D Model Exporter] Ã”Â£Ã´ Found scene in parent element`);
-              }
-            }
-            parent = parent.parentElement;
-            depth++;
           }
         }
       } catch (e) {
         console.debug(`[3D Model Exporter] Error checking canvas ${index}:`, e);
       }
     });
-    
-    // Method 4: Deep search in React/Vue/Angular component trees
+
+    // Deep search in React/Vue/Angular component trees
     const componentScenes = findScenesInComponents();
-    componentScenes.forEach(scene => {
-      if (!foundScenes.has(scene)) {
-        scenes.push(scene);
-        foundScenes.add(scene);
-        console.log(`[3D Model Exporter] Ã”Â£Ã´ Found scene in component tree`);
-      }
-    });
-    
-    // Method 5: Memory scanning for Scene instances (aggressive)
-    console.log('[3D Model Exporter] Â­ÅŸÃ¶Ã„ Memory scanning for orphaned scenes...');
-    const memoryScenes = scanMemoryForScenes(THREE);
-    memoryScenes.forEach(scene => {
-      if (!foundScenes.has(scene)) {
-        scenes.push(scene);
-        foundScenes.add(scene);
-        console.log(`[3D Model Exporter] Ã”Â£Ã´ Found orphaned scene in memory`);
-      }
-    });
-    
+    componentScenes.forEach(addFound);
+
+    // Memory scanning for Scene instances
+    if (scenes.length === 0) {
+      const memoryScenes = scanMemoryForScenes(THREE);
+      memoryScenes.forEach(addFound);
+    }
+
     return scenes;
   }
-  
-  // Ã”Ã˜Ã® REMOVED: extractRendererFromWebGL() - Breaks WebGL by calling getContext()
-  // This function was causing "WebGL unavailable" errors on Meshy.ai
-  // See: https://github.com/3Dparallax/insight/issues/122
-  // 
-  // function extractRendererFromWebGL(canvas, ctx) {
-  //   // DO NOT call getContext() - it locks the canvas to that context type
-  //   // and prevents the page from getting its own context!
-  // }
-  
+
   // Memory scan for orphaned scenes
-  function scanMemoryForScenes(THREE) {
+  function scanMemoryForScenes() {
     const scenes = [];
-    
+
     try {
       // Scan window object deeply
       function deepScan(obj, depth = 0, maxDepth = 3, visited = new WeakSet()) {
         if (depth > maxDepth || !obj || typeof obj !== 'object') return;
         if (visited.has(obj)) return;
         visited.add(obj);
-        
+
         try {
-          if (obj instanceof THREE.Scene) {
+          if (isThreeScene(obj)) {
             scenes.push(obj);
             return;
           }
-          
+
           for (const key in obj) {
             try {
               deepScan(obj[key], depth + 1, maxDepth, visited);
@@ -972,18 +1060,19 @@
           }
         } catch (e) {}
       }
-      
+
       deepScan(window);
     } catch (e) {
       console.debug('[3D Model Exporter] Memory scan error:', e);
     }
-    
+
     return scenes;
   }
-  
+
   // Get scene bounds for verification
   function getSceneBounds(scene) {
     try {
+      if (typeof THREE === 'undefined' || !THREE.Box3 || !THREE.Vector3) return null;
       const box = new THREE.Box3();
       scene.traverse(obj => {
         if (obj.geometry) {
@@ -1002,41 +1091,42 @@
       return null;
     }
   }
-  
+
   // Try to find renderer from canvas element
   function findRendererFromCanvas(canvas) {
     // Check if renderer is attached to canvas
     if (canvas.__three_renderer) {
       return canvas.__three_renderer;
     }
-    
+
     // Check parent elements
     let element = canvas;
     while (element) {
       if (element.__three_renderer) {
         return element.__three_renderer;
       }
-      
+
       // Check for common property names
       if (element.renderer && element.renderer.domElement === canvas) {
         return element.renderer;
       }
-      
+
       element = element.parentElement;
     }
-    
-    // Search all THREE.WebGLRenderer instances in window
+
+    // Search WebGLRenderer instances in window
     for (const key in window) {
       try {
         const obj = window[key];
-        if (obj && obj instanceof THREE.WebGLRenderer && obj.domElement === canvas) {
+        if (obj && typeof obj === 'object' && obj.domElement === canvas &&
+            (obj.isWebGLRenderer || obj.isWebGPURenderer || (typeof THREE !== 'undefined' && THREE.WebGLRenderer && obj instanceof THREE.WebGLRenderer))) {
           return obj;
         }
       } catch (e) {
         // Ignore
       }
     }
-    
+
     return null;
   }
   
@@ -1138,14 +1228,11 @@
   // Search Angular context for THREE.Scene
   function searchAngularForScene(context, depth = 0, maxDepth = 10) {
     if (!context || depth > maxDepth || typeof context !== 'object') return null;
-    
+
     try {
-      const THREE = window.THREE;
-      if (!THREE) return null;
-      
       for (const key in context) {
         const val = context[key];
-        if (val && val instanceof THREE.Scene) {
+        if (isThreeScene(val)) {
           return val;
         }
         if (typeof val === 'object' && val !== null) {
@@ -1154,109 +1241,106 @@
         }
       }
     } catch (e) {}
-    
+
     return null;
   }
-  
+
   // Search Vue 3 component for THREE.Scene
   function searchVue3ForScene(component, depth = 0, maxDepth = 10) {
     if (!component || depth > maxDepth) return null;
-    
+
     try {
-      const THREE = window.THREE;
-      if (!THREE) return null;
-      
       // Check props
       if (component.props) {
         for (const key in component.props) {
           const prop = component.props[key];
-          if (prop && prop instanceof THREE.Scene) {
+          if (isThreeScene(prop)) {
             return prop;
           }
         }
       }
-      
+
       // Check data
       if (component.data) {
         for (const key in component.data) {
           const data = component.data[key];
-          if (data && data instanceof THREE.Scene) {
+          if (isThreeScene(data)) {
             return data;
           }
         }
       }
-      
+
       // Check subTree
       if (component.subTree) {
         const scene = searchVue3ForScene(component.subTree, depth + 1, maxDepth);
         if (scene) return scene;
       }
     } catch (e) {}
-    
+
     return null;
   }
-  
+
   // Search React Fiber for THREE.Scene
   function searchFiberForScene(fiber, depth = 0, maxDepth = 10) {
     if (!fiber || depth > maxDepth) return null;
-    
+
     try {
       // Check memoizedProps
       if (fiber.memoizedProps) {
         for (const key in fiber.memoizedProps) {
           const prop = fiber.memoizedProps[key];
-          if (prop && prop instanceof THREE.Scene) {
+          if (isThreeScene(prop)) {
             return prop;
           }
         }
       }
-      
+
       // Check memoizedState
       if (fiber.memoizedState) {
         for (const key in fiber.memoizedState) {
           const state = fiber.memoizedState[key];
-          if (state && state instanceof THREE.Scene) {
+          if (isThreeScene(state)) {
             return state;
           }
         }
       }
-      
+
       // Recurse to child and sibling
       const childScene = searchFiberForScene(fiber.child, depth + 1, maxDepth);
       if (childScene) return childScene;
-      
+
       const siblingScene = searchFiberForScene(fiber.sibling, depth + 1, maxDepth);
       if (siblingScene) return siblingScene;
     } catch (e) {
       // Ignore
     }
-    
+
     return null;
   }
-  
+
   // Search Vue component for THREE.Scene
   function searchVueForScene(vm, depth = 0, maxDepth = 10) {
     if (!vm || depth > maxDepth) return null;
-    
+
     try {
       // Check Vue instance properties
       for (const key in vm) {
         const prop = vm[key];
-        if (prop && prop instanceof THREE.Scene) {
+        if (isThreeScene(prop)) {
           return prop;
         }
       }
-      
+
       // Check $data
       if (vm.$data) {
         for (const key in vm.$data) {
           const data = vm.$data[key];
-          if (data && data instanceof THREE.Scene) {
+          if (isThreeScene(data)) {
             return data;
           }
         }
       }
-      
+
       // Recurse to children
       if (vm.$children) {
         for (const child of vm.$children) {
@@ -1267,15 +1351,15 @@
     } catch (e) {
       // Ignore
     }
-    
+
     return null;
   }
   
-  // Count meshes in a scene
+  // Count meshes in a scene (works both with global THREE and bundled/ESM Three.js)
   function countMeshes(scene) {
     let count = 0;
     scene.traverse((object) => {
-      if (object instanceof THREE.Mesh) {
+      if (isThreeMesh(object)) {
         count++;
       }
     });
@@ -1325,7 +1409,7 @@
       }
     } else if (target.startsWith('id:')) {
       const id = target.slice(3);
-      const modelData = loadedModels.find(m => m.id === id);
+      const modelData = getAllCapturedModels().find(m => m.id === id);
       
       if (!modelData) {
         throw new Error('Model not found (reload the page and capture it again)');
@@ -1339,7 +1423,7 @@
       if (!blob) {
         throw new Error('Model data not available for export');
       }
-      return nativeCreateObjectURL(blob);
+      return registerExportBlob(blob);
     } else {
       throw new Error('Invalid export target');
     }
@@ -1359,7 +1443,7 @@
     }
     
     // Hand back a blob: URL the popup can download with the Save As dialog.
-    return nativeCreateObjectURL(blob);
+    return registerExportBlob(blob);
   }
   
   // Load Three.js exporters
@@ -1368,48 +1452,31 @@
       return; // Already loaded
     }
     
-    // Request exporter scripts from the content script (ISOLATED world) via a
-    // custom event handshake.
+    // Request exporter scripts from the content script (ISOLATED world) via
+    // window.postMessage (cross-browser safe across Chrome and Firefox).
     return new Promise((resolve, reject) => {
-      const requestId = `load-${Date.now()}`;
-      
-      const responseHandler = (event) => {
-        const detail = event.detail;
-        if (!detail || detail.requestId !== requestId || detail.action !== 'exportersLoaded') return;
-
-        window.removeEventListener('meshgrab-exporters', responseHandler);
-
-        if (detail.error) {
-          reject(new Error(detail.error));
-        } else {
-          console.log('[3D Model Exporter] Exporters loaded');
-          resolve();
-        }
-      };
-      
-      window.addEventListener('meshgrab-exporters', responseHandler);
-      
-      // Request exporters
-      window.dispatchEvent(new CustomEvent('meshgrab-load-exporters', { detail: { requestId } }));
-      
-      // Timeout after 5 seconds
-      setTimeout(() => {
-        window.removeEventListener('meshgrab-exporters', responseHandler);
+      const requestId = `load-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
+      const timer = setTimeout(() => {
+        pendingExporterLoads.delete(requestId);
         reject(new Error('Timeout loading exporters'));
       }, 5000);
+
+      pendingExporterLoads.set(requestId, { resolve, reject, timer });
+      sendResponse(requestId, 'load-exporters', {});
     });
   }
   
   // Export as GLTF/GLB
   function exportGLTF(object, binary = true) {
     return new Promise((resolve, reject) => {
-      if (!window.GLTFExporter) {
+      const ExporterClass = window.GLTFExporter || (typeof THREE !== 'undefined' && THREE.GLTFExporter);
+      if (!ExporterClass) {
         reject(new Error('GLTFExporter not available'));
         return;
       }
-      
-      const exporter = new THREE.GLTFExporter();
-      
+
+      const exporter = new ExporterClass();
+
       exporter.parse(
         object,
         (result) => {
@@ -1427,17 +1494,18 @@
       );
     });
   }
-  
+
   // Export as OBJ
   function exportOBJ(object) {
     return new Promise((resolve, reject) => {
-      if (!window.OBJExporter) {
+      const ExporterClass = window.OBJExporter || (typeof THREE !== 'undefined' && THREE.OBJExporter);
+      if (!ExporterClass) {
         reject(new Error('OBJExporter not available'));
         return;
       }
-      
+
       try {
-        const exporter = new THREE.OBJExporter();
+        const exporter = new ExporterClass();
         const result = exporter.parse(object);
         resolve(new Blob([result], { type: 'text/plain' }));
       } catch (error) {
@@ -1445,48 +1513,51 @@
       }
     });
   }
-  
-  // Hook into Three.js constructor to track scenes
-  let threeJSRetries = 0;
+
+  // Hook into Three.js official devtools API (non-invasive approach)
+  // Three.js dispatches CustomEvents where the payload is in `event.detail`
+  // (e.g. `new CustomEvent('observe', { detail: rendererOrScene })`).
   function hookThreeJS() {
-    // Use Three.js official devtools API (non-invasive approach)
-    // See: https://github.com/mrdoob/three.js/blob/dev/devtools/README.md
-    
-    // Set up devtools flag - Three.js will detect this and send us data
-    window.__THREE_DEVTOOLS__ = {
-      revision: 'unknown',
-      dispatchEvent: function(event) {
-        if (event.type === 'register') {
-          console.log(`[3D Model Exporter] Ã”Â£Ã´ Three.js detected: r${event.revision}`);
-          window.__THREE_DEVTOOLS__.revision = event.revision;
-        } else if (event.type === 'observe') {
-          // Three.js is sending us objects (renderers, scenes, etc.)
-          if (event.object) {
-            if (event.object.isWebGLRenderer || event.object.isWebGPURenderer) {
-              console.log('[3D Model Exporter] Ã”Â£Ã´ Renderer detected via devtools API');
-              detectedData.renderers.push(event.object);
-            } else if (event.object.isScene) {
-              console.log('[3D Model Exporter] Ã”Â£Ã´ Scene detected via devtools API');
-              if (!detectedData.scenes.includes(event.object)) {
-                detectedData.scenes.push(event.object);
+    if (!window.__THREE_DEVTOOLS__ || !window.__THREE_DEVTOOLS__.__meshgrabInstalled) {
+      const existingDevtools = window.__THREE_DEVTOOLS__;
+      const devtoolsProxy = {
+        __meshgrabInstalled: true,
+        revision: (existingDevtools && existingDevtools.revision) || 'unknown',
+        dispatchEvent: function(event) {
+          try {
+            if (event && event.type === 'register') {
+              const rev = (event.detail && event.detail.revision) || event.revision || 'unknown';
+              console.log(`[3D Model Exporter] Three.js detected via devtools API: r${rev}`);
+              devtoolsProxy.revision = rev;
+            } else if (event && event.type === 'observe') {
+              const target = event.detail || event.object;
+              if (target && typeof target === 'object') {
+                if (target.isWebGLRenderer || target.isWebGPURenderer || typeof target.render === 'function') {
+                  console.log('[3D Model Exporter] Renderer detected via devtools API');
+                  hookRendererInstance(target);
+                } else if (isThreeScene(target)) {
+                  console.log('[3D Model Exporter] Scene detected via devtools API');
+                  recordDevtoolsScene(target);
+                }
               }
             }
+          } catch (e) { /* ignore */ }
+
+          if (existingDevtools && typeof existingDevtools.dispatchEvent === 'function') {
+            try {
+              existingDevtools.dispatchEvent(event);
+            } catch (e) { /* ignore */ }
           }
         }
-      }
-    };
-    
-    // If Three.js is already loaded, it won't trigger register event
-    // So we also do passive detection as backup
+      };
+
+      window.__THREE_DEVTOOLS__ = devtoolsProxy;
+    }
+
     if (typeof THREE !== 'undefined' && window.THREE) {
-      console.log('[3D Model Exporter] Ã”Â£Ã´ Three.js already loaded (passive detection)');
-      // Don't hook or modify - just note it's available
-    } else {
-      // Three.js not loaded yet: retry a bounded number of times so we do not
-      // leave a permanent polling timer running on pages that never load Three.js.
-      if (threeJSRetries++ < 20) {
-        setTimeout(hookThreeJS, 500);
-      }
+      console.log('[3D Model Exporter] Three.js already loaded (passive detection)');
+    } else if (threeJSRetries++ < 20) {
+      setTimeout(hookThreeJS, 500);
     }
   }
   
@@ -1629,10 +1700,13 @@
         }
       });
       
-      observer.observe(document.body, {
-        childList: true,
-        subtree: true
-      });
+      const targetNode = document.body || document.documentElement;
+      if (targetNode) {
+        observer.observe(targetNode, {
+          childList: true,
+          subtree: true
+        });
+      }
       
       console.log('[3D Model Exporter] Ã”Â£Ã´ DOM observer active');
     } catch (e) {
