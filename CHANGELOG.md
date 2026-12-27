@@ -2,6 +2,15 @@
 
 All notable changes to 3D Model Exporter will be documented in this file.
 
+## [1.1.2] - 2026-12-27
+
+### Export Timeout Fix (Reliable Save As)
+
+- **FIXED (critical)**: `inject.js` (MAIN world) now registers the `meshgrab-request` bridge **first**, before any hook setup, and each hook install is wrapped in its own guard. A failure in one hook can no longer prevent scan/export from being answered.
+- **FIXED (critical)**: The content script now guarantees the MAIN-world bridge exists before every request. It pings the page and, if nothing answers, re-injects `inject.js` itself (same mechanism the V4 reference build uses). This fixes the "Export timeout" that happened when the extension was reloaded while the tab was already open, so `inject.js` had never run on that page.
+- **CHANGED**: `inject.js` added to `web_accessible_resources` so the content script can inject it into the page.
+- Result: export now opens the "Save As" dialog and saves the model, as expected.
+
 ## [1.1.1] - 2026-12-27
 
 ### Save As Download Fix

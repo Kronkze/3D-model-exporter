@@ -1,4 +1,4 @@
-// Popup script for 3D Model Exporter extension v1.1.1
+// Popup script for 3D Model Exporter extension v1.1.2
 
 let sceneData = null;       // Result of the last live scan (may be null).
 let storedModels = [];      // Captured-model metadata persisted by the extension.
