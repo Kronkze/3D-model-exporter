@@ -3,12 +3,42 @@
 (function() {
   'use strict';
   
-  console.log('[3D Model Exporter v1.1.1] Inject script initializing...');
-  
+  console.log('[3D Model Exporter v1.1.2] Inject script initializing...');
+
   // ========================================
-  // MESHY.AI WORKER HOOKING (Priority #1)
+  // REQUEST BRIDGE (custom events)
   // ========================================
-  
+  // Registered FIRST, before any hook setup below. That way the content script
+  // always gets an answer, even if one of the hooks fails to install. This is
+  // the same CustomEvent handshake the reference (V4) build uses.
+  window.addEventListener('meshgrab-request', (event) => {
+    const data = event.detail;
+    if (!data) return;
+
+    if (data.action === 'ping') {
+      // Liveness probe from the content script - proves the MAIN-world bridge
+      // is alive (used to decide whether inject.js needs to be re-injected).
+      sendResponse(data.requestId, 'pingResponse', {});
+    } else if (data.action === 'scan') {
+      scanPage().then(
+        (result) => sendResponse(data.requestId, 'scanResponse', { data: result }),
+        (error) => sendResponse(data.requestId, 'scanResponse', { error: error.message })
+      );
+    } else if (data.action === 'export') {
+      exportModel(data.format, data.target).then(
+        (downloadUrl) => sendResponse(data.requestId, 'exportResponse', { downloadUrl }),
+        (error) => sendResponse(data.requestId, 'exportResponse', { error: error.message })
+      );
+    }
+  });
+
+  // Send a response back to the content script.
+  function sendResponse(requestId, action, payload) {
+    window.dispatchEvent(new CustomEvent('meshgrab-response', {
+      detail: { requestId, action, ...payload }
+    }));
+  }
+
   // ========================================
   // CAPTURE STORE (unified: worker + network + createObjectURL)
   // ========================================
@@ -220,36 +250,6 @@
     }
   })();
   
-  // Listen for download requests
-  window.addEventListener('message', (event) => {
-    if (event.data && event.data.type === 'DOWNLOAD_MODEL') {
-      const modelId = event.data.modelId;
-      const model = loadedModels.find(m => m.id === modelId);
-      
-      if (model) {
-        console.log('[Meshy:CAPTURE] Download request for model:', modelId);
-        
-        // Send ArrayBuffer back
-        window.postMessage({
-          type: 'MODEL_DATA',
-          modelId: modelId,
-          buffer: model.buffer,
-          filename: model.filename
-        }, '*');
-        
-        console.log('[Meshy:CAPTURE] ✅ MODEL_DATA posted to window');
-      } else {
-        console.error('[Meshy:CAPTURE] ❌ Model not found:', modelId);
-      }
-    } else if (event.data && event.data.type === 'GET_MODELS') {
-      // Send model list
-      window.postMessage({
-        type: 'MODELS_LIST',
-        models: loadedModels.map(metaOf)
-      }, '*');
-    }
-  });
-  
   // ========================================
   // THREE.JS SCENE DETECTION (Original Code)
   // ========================================
@@ -268,46 +268,19 @@
   // top of this file (loadedModels / modelCache).
   
   
-  // Hook into fetch and XMLHttpRequest to capture model loads (Priority #1)
-  interceptNetworkRequests();
-  
-  
-  // Hook into Three.js if available
-  hookThreeJS();
-  
-  // Monitor for dynamically added canvases
-  observeDOMChanges();
-  
-  // Break out of iframe sandboxing if needed
-  breakIframeSandbox();
-  
-  // Listen for requests from the content script (ISOLATED world).
-  // We use window.postMessage instead of CustomEvent: postMessage reliably
-  // crosses the ISOLATED <-> MAIN world boundary, whereas CustomEvent `detail`
-  // does not reach the other world in current Chrome (which made scan/export
-  // always time out).
-  window.addEventListener('message', (event) => {
-    if (event.source !== window) return;
-    const data = event.data;
-    if (!data || data.__meshgrab !== 'req') return;
+  // Hook into fetch and XMLHttpRequest to capture model loads (Priority #1).
+  // Each hook is installed in isolation so a failure in one never prevents the
+  // others (or, more importantly, the request bridge above) from working.
+  try { interceptNetworkRequests(); } catch (e) { console.error('[3D Model Exporter] Network hook failed:', e); }
 
-    if (data.action === 'scan') {
-      scanPage().then(
-        (result) => sendResponse(data.requestId, 'scanResponse', { data: result }),
-        (error) => sendResponse(data.requestId, 'scanResponse', { error: error.message })
-      );
-    } else if (data.action === 'export') {
-      exportModel(data.format, data.target).then(
-        (downloadUrl) => sendResponse(data.requestId, 'exportResponse', { downloadUrl }),
-        (error) => sendResponse(data.requestId, 'exportResponse', { error: error.message })
-      );
-    }
-  });
-  
-  // Send a response back to the content script.
-  function sendResponse(requestId, action, payload) {
-    window.postMessage({ __meshgrab: 'res', requestId, action, ...payload }, '*');
-  }
+  // Hook into Three.js if available
+  try { hookThreeJS(); } catch (e) { console.error('[3D Model Exporter] Three.js hook failed:', e); }
+
+  // Monitor for dynamically added canvases
+  try { observeDOMChanges(); } catch (e) { console.error('[3D Model Exporter] DOM observer failed:', e); }
+
+  // Break out of iframe sandboxing if needed
+  try { breakIframeSandbox(); } catch (e) { console.error('[3D Model Exporter] Iframe check failed:', e); }
 
   // Human-readable warnings describing why extraction may be limited.
   function buildScanWarnings(hasSceneGraph) {
@@ -1395,34 +1368,33 @@
       return; // Already loaded
     }
     
-    // Request exporter scripts from the content script (ISOLATED world) over
-    // window.postMessage.
+    // Request exporter scripts from the content script (ISOLATED world) via a
+    // custom event handshake.
     return new Promise((resolve, reject) => {
       const requestId = `load-${Date.now()}`;
       
       const responseHandler = (event) => {
-        if (event.source !== window) return;
-        const data = event.data;
-        if (data && data.__meshgrab === 'res' && data.requestId === requestId && data.action === 'exportersLoaded') {
-          window.removeEventListener('message', responseHandler);
-          
-          if (data.error) {
-            reject(new Error(data.error));
-          } else {
-            console.log('[3D Model Exporter] Exporters loaded');
-            resolve();
-          }
+        const detail = event.detail;
+        if (!detail || detail.requestId !== requestId || detail.action !== 'exportersLoaded') return;
+
+        window.removeEventListener('meshgrab-exporters', responseHandler);
+
+        if (detail.error) {
+          reject(new Error(detail.error));
+        } else {
+          console.log('[3D Model Exporter] Exporters loaded');
+          resolve();
         }
       };
       
-      window.addEventListener('message', responseHandler);
+      window.addEventListener('meshgrab-exporters', responseHandler);
       
       // Request exporters
-      window.postMessage({ __meshgrab: 'req', action: 'load-exporters', requestId }, '*');
+      window.dispatchEvent(new CustomEvent('meshgrab-load-exporters', { detail: { requestId } }));
       
       // Timeout after 5 seconds
       setTimeout(() => {
-        window.removeEventListener('message', responseHandler);
+        window.removeEventListener('meshgrab-exporters', responseHandler);
         reject(new Error('Timeout loading exporters'));
       }, 5000);
     });

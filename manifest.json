@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "3D Model Exporter Universal",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "description": "Extract 3D models from Three.js and decrypt Meshy.ai files",
   "permissions": [
     "activeTab",
@@ -43,7 +43,7 @@
   ],
   "web_accessible_resources": [
     {
-      "resources": ["lib/GLTFExporter.js", "lib/OBJExporter.js", "lib/three.module.min.js"],
+      "resources": ["inject.js", "lib/GLTFExporter.js", "lib/OBJExporter.js", "lib/three.module.min.js"],
       "matches": ["<all_urls>"]
     }
   ]
