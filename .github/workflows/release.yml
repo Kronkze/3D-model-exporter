@@ -89,30 +89,11 @@ jobs:
         echo "$NOTES" >> $GITHUB_OUTPUT
         echo "EOF" >> $GITHUB_OUTPUT
     
-    - name: Create distribution ZIP from main branch
+    - name: Create distribution ZIPs from main branch
       run: |
-        mkdir -p dist
-        
-        # Create ZIP with specific name
-        # background.js MUST be included: manifest.json declares it as the
-        # background.service_worker, and Chrome refuses to load the extension
-        # ("Failed to load background script") when it is missing.
-        zip -r "dist/3D-Model-Exporter.zip" \
-          manifest.json \
-          background.js \
-          popup.html \
-          popup.js \
-          content.js \
-          inject.js \
-          icons/icon16.png \
-          icons/icon48.png \
-          icons/icon128.png \
-          lib/GLTFExporter.js \
-          lib/OBJExporter.js \
-          lib/three.module.min.js \
-          LICENSE
-        
-        echo "✓ ZIP created successfully from main branch"
+        node scripts/build.js
+        cp "dist/3D-Model-Exporter-v${{ steps.version.outputs.VERSION }}.zip" "dist/3D-Model-Exporter.zip"
+        echo "✓ Cross-browser ZIPs created successfully from main branch"
         ls -lh dist/
     
     - name: Upload artifacts
@@ -129,6 +110,8 @@ jobs:
         body: ${{ steps.release_notes.outputs.NOTES }}
         files: |
           dist/3D-Model-Exporter.zip
+          dist/3D-Model-Exporter-chrome-v${{ steps.version.outputs.VERSION }}.zip
+          dist/3D-Model-Exporter-firefox-v${{ steps.version.outputs.VERSION }}.zip
         draft: false
         prerelease: false
         target_commitish: main

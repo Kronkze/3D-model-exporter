@@ -1,14 +1,13 @@
-// Cross-platform build script for 3D Model Exporter.
+// Cross-platform, cross-browser build script for 3D Model Exporter.
 //
-// Produces:
-//   build/                         -> staged copy of the extension files
-//   dist/3D-Model-Exporter-vX.zip  -> installable package
+// Syncs Mozilla's webextension-polyfill from node_modules (when installed) and produces:
+//   build/                                -> staged universal copy of the extension
+//   dist/3D-Model-Exporter-vX.zip         -> universal package (Chrome 121+, Edge, Brave, Opera, Firefox 128+)
+//   dist/3D-Model-Exporter-chrome-vX.zip  -> Chromium store-clean package (no Firefox-only manifest keys)
+//   dist/3D-Model-Exporter-firefox-vX.zip -> Firefox store-clean package (background.scripts + gecko settings)
 //
 // The ZIP is written by hand so that every entry name uses a forward slash
-// ("/") exactly as required by the ZIP spec and by Chrome's extension loader.
-// PowerShell's Compress-Archive (used by the old build.bat) writes backslashes
-// on some Windows versions, which is why Chrome reported
-// "Failed to load background script" after unpacking the archive.
+// ("/") exactly as required by the ZIP spec and by Chrome/Firefox loaders.
 
 const fs = require('fs');
 const path = require('path');
@@ -18,9 +17,13 @@ const ROOT = path.resolve(__dirname, '..');
 const BUILD_DIR = path.join(ROOT, 'build');
 const DIST_DIR = path.join(ROOT, 'dist');
 
+const POLYFILL_SRC_DIR = path.join(ROOT, 'node_modules', 'webextension-polyfill', 'dist');
+const POLYFILL_FILES = [
+  'browser-polyfill.min.js',
+  'browser-polyfill.min.js.map'
+];
+
 // Files that make up the installable extension (relative to the project root).
-// manifest.json's background.service_worker points at background.js, so it MUST
-// be part of the package - omitting it is the cause of the reported error.
 const REQUIRED_FILES = [
   'manifest.json',
   'background.js',
@@ -28,6 +31,7 @@ const REQUIRED_FILES = [
   'inject.js',
   'popup.html',
   'popup.js',
+  'lib/browser-polyfill.min.js',
   'lib/GLTFExporter.js',
   'lib/OBJExporter.js',
   'lib/three.module.min.js',
@@ -38,6 +42,7 @@ const REQUIRED_FILES = [
 
 // Extra files that are copied when present (never fatal when missing).
 const OPTIONAL_FILES = [
+  'lib/browser-polyfill.min.js.map',
   'icons/icon16.svg',
   'icons/icon48.svg',
   'icons/icon128.svg',
@@ -154,7 +159,45 @@ function createZip(entries, outPath) {
 
 // ---------------------------------------------------------------------------
 
+function syncPolyfill() {
+  if (!fs.existsSync(POLYFILL_SRC_DIR)) return;
+  const libDir = path.join(ROOT, 'lib');
+  fs.mkdirSync(libDir, { recursive: true });
+  for (const filename of POLYFILL_FILES) {
+    const src = path.join(POLYFILL_SRC_DIR, filename);
+    if (fs.existsSync(src)) {
+      fs.copyFileSync(src, path.join(libDir, filename));
+    }
+  }
+  console.log('Synced webextension-polyfill from node_modules to lib/');
+}
+
+function buildChromeManifest(baseManifest) {
+  const m = JSON.parse(JSON.stringify(baseManifest));
+  if (m.background) {
+    delete m.background.scripts;
+  }
+  delete m.browser_specific_settings;
+  return Buffer.from(JSON.stringify(m, null, 2) + '\n', 'utf8');
+}
+
+function buildFirefoxManifest(baseManifest) {
+  const m = JSON.parse(JSON.stringify(baseManifest));
+  if (m.background) {
+    delete m.background.service_worker;
+  }
+  return Buffer.from(JSON.stringify(m, null, 2) + '\n', 'utf8');
+}
+
+function withManifestOverride(entries, manifestBuf) {
+  return entries.map((entry) =>
+    entry.name === 'manifest.json' ? { name: 'manifest.json', data: manifestBuf } : entry
+  );
+}
+
 function main() {
+  syncPolyfill();
+
   const manifest = JSON.parse(fs.readFileSync(path.join(ROOT, 'manifest.json'), 'utf8'));
   const version = manifest.version;
   const packageName = `3D-Model-Exporter-v${version}`;
@@ -170,11 +213,21 @@ function main() {
     process.exit(1);
   }
 
-  if (manifest.background && manifest.background.service_worker) {
-    const sw = manifest.background.service_worker;
-    if (!fs.existsSync(path.join(ROOT, sw))) {
-      console.error(`manifest.json declares a service worker "${sw}" that does not exist.`);
-      process.exit(1);
+  if (manifest.background) {
+    if (manifest.background.service_worker) {
+      const sw = manifest.background.service_worker;
+      if (!fs.existsSync(path.join(ROOT, sw))) {
+        console.error(`manifest.json declares a service worker "${sw}" that does not exist.`);
+        process.exit(1);
+      }
+    }
+    if (Array.isArray(manifest.background.scripts)) {
+      for (const script of manifest.background.scripts) {
+        if (!fs.existsSync(path.join(ROOT, script))) {
+          console.error(`manifest.json declares a background script "${script}" that does not exist.`);
+          process.exit(1);
+        }
+      }
     }
   }
 
@@ -199,11 +252,18 @@ function main() {
     entries.push({ name: rel.split(path.sep).join('/'), data: fs.readFileSync(src) });
   }
 
-  const zipPath = path.join(DIST_DIR, `${packageName}.zip`);
-  createZip(entries, zipPath);
+  const universalZipPath = path.join(DIST_DIR, `${packageName}.zip`);
+  const chromeZipPath = path.join(DIST_DIR, `3D-Model-Exporter-chrome-v${version}.zip`);
+  const firefoxZipPath = path.join(DIST_DIR, `3D-Model-Exporter-firefox-v${version}.zip`);
+
+  createZip(entries, universalZipPath);
+  createZip(withManifestOverride(entries, buildChromeManifest(manifest)), chromeZipPath);
+  createZip(withManifestOverride(entries, buildFirefoxManifest(manifest)), firefoxZipPath);
 
   console.log(`Staged ${entries.length} files in build/`);
-  console.log(`Created ${path.relative(ROOT, zipPath)}`);
+  console.log(`Created ${path.relative(ROOT, universalZipPath)} (Universal: Chrome, Edge, Brave, Opera, Firefox)`);
+  console.log(`Created ${path.relative(ROOT, chromeZipPath)} (Chromium store-clean)`);
+  console.log(`Created ${path.relative(ROOT, firefoxZipPath)} (Firefox store-clean)`);
   entries.forEach(e => console.log(`   / ${e.name}`));
   console.log('');
   console.log('Build complete.');

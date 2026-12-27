@@ -1,6 +1,6 @@
-# 3D Model Exporter Chrome Extension
+# 3D Model Exporter Cross-Browser Extension
 
-A powerful Chrome Extension (Manifest V3) that detects and exports 3D models from Three.js and WebGL canvases, **including React Three Fiber with proven MeshySec method**.
+A powerful Cross-Browser Extension (Manifest V3, powered by Mozilla's **`webextension-polyfill`**) that detects and exports 3D models from Three.js and WebGL canvases across **Chrome, Firefox, Edge, Brave, Opera, and other WebExtension browsers**, **including React Three Fiber with proven MeshySec method**.
 
 ## ✨ NEW in v0.2.0
 
@@ -53,13 +53,15 @@ Multi-method detection
 
 ## 🛠️ Technical Architecture
 
-### Manifest V3 Components
+### Manifest V3 Cross-Browser Components
 
-- **manifest.json** - Extension configuration with minimal permissions (`activeTab`, `scripting`, `downloads`)
-- **popup.html/js** - User interface showing detected canvases, scenes, and export controls
-- **content.js** - Bridge script running in isolated world, communicates via custom events
+- **manifest.json** - Universal Manifest V3 config supporting both Chromium (`background.service_worker`) and Firefox (`background.scripts` + `browser_specific_settings.gecko`)
+- **lib/browser-polyfill.min.js** - Mozilla's `webextension-polyfill` providing a unified Promise-based `browser.*` API across Chrome, Firefox, Edge, Brave, Opera, and Safari
+- **background.js** - Cross-browser background service worker / event page handling captured-model storage and extension-origin blob downloads for Firefox
+- **popup.html/js** - User interface showing detected canvases, scenes, host-permission prompt (when needed on Firefox), and export controls
+- **content.js** - Bridge script running in isolated world, communicates with `inject.js` via `window.postMessage` (compatible with Firefox Xray compartments and Chrome isolated worlds)
 - **inject.js** - Injected into MAIN world with access to page's Three.js instance
-- **lib/** - Three.js exporters (GLTFExporter, OBJExporter)
+- **lib/** - `webextension-polyfill` and Three.js exporters (`GLTFExporter`, `OBJExporter`)
 
 ### How It Works
 
@@ -81,62 +83,54 @@ Multi-method detection
 
 ## 📋 Requirements
 
-- Google Chrome or Chromium-based browser (Edge, Brave, etc.)
-- Chrome version 88+ (Manifest V3 support)
+- **Chrome / Chromium-based browsers** (Chrome 121+, Edge, Brave, Opera, Vivaldi)
+- **Mozilla Firefox** (Firefox 128+ for Manifest V3 `world: "MAIN"` support)
 - Target websites using Three.js or serving 3D model files
 
 ## 🚀 Installation Instructions
 
-### Step 1: Prepare the Extension
+### Step 1: Prepare / Build the Extension
 
 1. **Download or clone this repository**:
    ```bash
-   git clone https://github.com/burakbehlull/meshgrab.git
-   cd meshgrab
+   git clone https://github.com/burakbehlull/3D-model-exporter.git
+   cd 3D-model-exporter
    ```
 
-2. **Verify file structure**:
+2. **(Optional) Build browser packages**:
+   ```bash
+   npm install
+   npm run build
    ```
-   web-model-exporter/
-   ├── manifest.json
-   ├── popup.html
-   ├── popup.js
-   ├── content.js
-   ├── inject.js
-   ├── lib/
-   │   ├── GLTFExporter.js
-   │   ├── OBJExporter.js
-   │   └── three.module.min.js
-   ├── icons/
-   │   ├── icon16.png
-   │   ├── icon48.png
-   │   └── icon128.png
-   └── README.md
-   ```
+   This creates three ZIP packages in `dist/`:
+   - `3D-Model-Exporter-vX.zip` — Universal (Chrome, Edge, Brave, Opera, Firefox)
+   - `3D-Model-Exporter-chrome-vX.zip` — Chromium store-clean build
+   - `3D-Model-Exporter-firefox-vX.zip` — Firefox store-clean build
 
-3. **(Optional) Generate better icons**:
-   - Open `icons/create-icons.html` in your browser
-   - Right-click each canvas and "Save image as..."
-   - Save as `icon16.png`, `icon48.png`, `icon128.png` in the `icons/` folder
+### Step 2A: Load Extension in Chrome / Edge / Brave / Opera
 
-### Step 2: Load Extension in Chrome
-
-1. **Open Chrome Extensions Page**:
-   - Navigate to `chrome://extensions/`
-   - Or use menu: ⋮ → Extensions → Manage Extensions
+1. **Open Extensions Page**:
+   - Navigate to `chrome://extensions/` (or `edge://extensions/`, `brave://extensions/`)
 
 2. **Enable Developer Mode**:
    - Toggle the "Developer mode" switch in the top-right corner
 
 3. **Load Unpacked Extension**:
    - Click "Load unpacked" button
-   - Navigate to the `web-model-exporter` folder
-   - Click "Select Folder"
+   - Select the repository folder (or `build/`)
 
-4. **Verify Installation**:
-   - You should see "MeshGrab" appear in your extensions list
-   - The extension icon should appear in your Chrome toolbar
-   - Status should show "Enabled"
+### Step 2B: Load Extension in Firefox (128+)
+
+1. **Open Temporary Add-ons Page**:
+   - Navigate to `about:debugging#/runtime/this-firefox`
+
+2. **Load Temporary Add-on**:
+   - Click **"Load Temporary Add-on..."**
+   - Select `manifest.json` from the repository folder (or `dist/3D-Model-Exporter-firefox-vX.zip`)
+
+3. **Grant Site Access (Recommended for Auto-Capture)**:
+   - In Firefox Manifest V3, host permissions (`<all_urls>`) may start disabled until approved.
+   - Click the extension icon and press **"🔓 Grant Site Access"** (or enable permissions under `about:addons` → Permissions) so network/worker models are auto-captured on page load.
 
 ### Step 3: Pin the Extension (Optional)
 
