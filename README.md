@@ -1,18 +1,18 @@
-# 3D Model Exporter Chrome Extension - v0.2.0 🎉
+# 3D Model Exporter Chrome Extension
 
 A powerful Chrome Extension (Manifest V3) that detects and exports 3D models from Three.js and WebGL canvases, **including React Three Fiber with proven MeshySec method**.
 
 ## ✨ NEW in v0.2.0
 
-### 🎉 BREAKTHROUGH - MeshySec Method Implemented!
-- ✅ **React Fiber BFS Search** - Copied from [working MeshySec extension](https://github.com/imluri/MeshySec)
+### 🎉 BREAKTHROUGH - Method Implemented!
+- ✅ **React Fiber BFS Search** - Copieded
 - ✅ **Breadth-First Search** - Finds scene faster than depth-first
-- ✅ **Proven method** - Based on extension that ACTUALLY works on Meshy.ai
+- ✅ **Proven method** - Based on extension that ACTUALLY works on Create Model AI Sites
 - ✅ **300k node search** - Bounded with guards against cycles
-- ✅ **Priority detection** - Tries MeshySec method FIRST
+- ✅ **Priority detection** - Tries method FIRST
 
 ### 📊 Why This Will Work:
-**MeshySec extension works on Meshy.ai!** I analyzed their code and implemented their exact method:
+I analyzed their code and implemented their exact method:
 
 1. **Get React Fiber** from canvas and parent elements
 2. **BFS traversal** through React component tree (NOT DFS!)
@@ -35,10 +35,10 @@ A powerful Chrome Extension (Manifest V3) that detects and exports 3D models fro
 - ✅ **Extended Format Support** - GLB, GLTF, OBJ, FBX, DAE, STL, PLY, 3DS
 
 ### 🎮 Optimized For:
-- **Meshy.ai** ⭐ - Nested canvas + React components
-- **Tripo.ai** ⭐ - Direct network capture  
-- **Sketchfab** - Iframe embeds
-- **Custom Three.js apps** - Multi-method detection
+Nested canvas + React components
+Direct network capture  
+Iframe embeds
+Multi-method detection
 
 ---
 
@@ -91,7 +91,7 @@ A powerful Chrome Extension (Manifest V3) that detects and exports 3D models fro
 
 1. **Download or clone this repository**:
    ```bash
-   git clone https://github.com/yourusername/meshgrab.git
+   git clone https://github.com/burakbehlull/meshgrab.git
    cd meshgrab
    ```
 
@@ -257,7 +257,7 @@ You are responsible for:
 ### Test on Three.js Examples
 
 1. Visit: https://threejs.org/examples/#webgl_animation_keyframes
-2. Open MeshGrab popup
+2. Open ModelExporter popup
 3. Should detect: 1+ canvases, 1 scene, multiple meshes
 4. Export as GLB and open in a 3D viewer
 
@@ -376,11 +376,6 @@ Contributions welcome! Please:
 4. Test thoroughly
 5. Submit a pull request
 
-## 📞 Support
-
-- **Issues**: https://github.com/yourusername/meshgrab/issues
-- **Discussions**: https://github.com/yourusername/meshgrab/discussions
-
 ## 🙏 Acknowledgments
 
 - Three.js team for the excellent 3D library
@@ -389,6 +384,6 @@ Contributions welcome! Please:
 
 ---
 
-**Made with ❤️ by developers, for developers**
+**Made with ❤️ by developers, for Burak Behlül**
 
 *Remember: Use responsibly and respect intellectual property rights!*
